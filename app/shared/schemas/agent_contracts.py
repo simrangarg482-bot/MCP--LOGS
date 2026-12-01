@@ -56,6 +56,12 @@ class EvidenceItem(BaseModel):
     retrieved_at: datetime
     source_timestamp: datetime | None = None
     metadata: dict[str, str] = Field(default_factory=dict)
+    # Where the item came from, so that a saved copy can be authorized again for
+    # each reader (`core.incidents.evidence_sources`). Set by the server, never
+    # from connector data. Absent on items saved before this existed.
+    document_id: uuid.UUID | None = None
+    project_id: uuid.UUID | None = None
+    permission_code: str | None = None
 
 
 class RootCauseHypothesis(BaseModel):

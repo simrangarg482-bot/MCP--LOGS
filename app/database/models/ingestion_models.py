@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    ForeignKeyConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -54,6 +55,10 @@ class IngestionJob(Base):
     pages_fetched: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     items_discovered: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     items_skipped: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    #: Items skipped because another connector, in a different project, owns them.
+    items_conflicted: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
     chunks_embedded: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error_type: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -82,6 +87,11 @@ class Document(Base):
 
     __tablename__ = "documents"
     __table_args__ = (
+        # A row can only name a project of its own organization.
+        ForeignKeyConstraint(
+            ["project_id", "organization_id"], ["projects.id", "projects.organization_id"],
+            name="fk_documents_project_same_org",
+        ),
         UniqueConstraint(
             "organization_id",
             "source",
@@ -90,6 +100,12 @@ class Document(Base):
             name="uq_documents_org_source_external_hash",
         ),
         Index("ix_documents_org_status", "organization_id", "status"),
+        Index(
+            "ix_documents_connector_config",
+            "connector_config_id",
+            postgresql_where=text("connector_config_id IS NOT NULL"),
+        ),
+        Index("ix_documents_org_project_acl", "organization_id", "project_id", "acl_permission_code"),
         # Serves "find the current version of this item" (ingestion) without
         # scanning superseded history.
         Index(
@@ -118,6 +134,13 @@ class Document(Base):
     status: Mapped[str] = mapped_column(Text, nullable=False, default="proposed")  # proposed/published
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     acl_permission_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: The connector that owns this document. NULL for manual documents and for
+    #: legacy rows that have not been reconciled.
+    connector_config_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("connector_configs.id", ondelete="SET NULL", name="fk_documents_connector_config"),
+        nullable=True,
+    )
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Set when a newer version of the same (organization_id, source,
     # external_id) replaces this row. `NULL` means "this is the current

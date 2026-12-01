@@ -62,6 +62,10 @@ class _Document:
         self.status = status
         self.deleted_at = deleted_at
         self.title = title
+        self.superseded_at = None
+        self.source = "manual"
+        self.external_id = str(id)
+        self.acl_permission_code = "knowledge:read"
 
 
 class _Edge:
@@ -105,7 +109,10 @@ def _user(organization_id: uuid.UUID, *, projects: dict | None = None) -> Identi
         subject=str(uuid.uuid4()),
         organization_id=organization_id,
         user_id=uuid.uuid4(),
-        project_permissions=projects or {},
+        # every member in these tests may read knowledge where they are a member
+        project_permissions={
+            project: codes | {"knowledge:read"} for project, codes in (projects or {}).items()
+        },
     )
 
 
@@ -146,6 +153,13 @@ def world(monkeypatch):
 
     monkeypatch.setattr(
         proactive_service.knowledge_repository, "get_document_by_id", fake_get_document_by_id
+    )
+
+    async def fake_get_metadata_value(session, document_id, key):
+        return None
+
+    monkeypatch.setattr(
+        proactive_service.knowledge_repository, "get_metadata_value", fake_get_metadata_value
     )
 
     async def fake_list_active_edges_by_relationship_type(

@@ -105,6 +105,7 @@ from langchain_core.callbacks import UsageMetadataCallbackHandler
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents import cost_budget, repository
+from app.agents.access import search_filters
 from app.agents.graph import GraphState, build_graph, build_investigation_graph
 from app.agents.knowledge_gap import repository as knowledge_gap_repository
 from app.agents.knowledge_gap.pipeline import detect_knowledge_gaps as _run_knowledge_gap_pipeline
@@ -112,6 +113,7 @@ from app.agents.llm import TRANSIENT_LLM_ERRORS, get_llm
 from app.agents.postmortem.pipeline import run_postmortem_pipeline
 from app.agents.schemas import AgentExecution, AgentExecutionStats
 from app.agents.telemetry import get_estimated_cost_usd, summarize_usage
+from app.core.access import service as access_service
 from app.core.audit.service import record_audit_event
 from app.core.exceptions import (
     EKIPError,
@@ -121,12 +123,13 @@ from app.core.exceptions import (
 )
 from app.core.incidents import service as incidents_service
 from app.core.incidents.schemas import ActionItem
+from app.core.knowledge import service as knowledge_service
 from app.core.memory import service as memory_service
 from app.core.users.service import require_permission
 from app.database.models.agent_models import KnowledgeGapReport
 from app.retrieval import service as retrieval_service
 from app.retrieval.ranking.fusion import reciprocal_rank_fusion
-from app.retrieval.schemas import CollectionName, ScoredChunk, SearchFilters
+from app.retrieval.schemas import CollectionName, ScoredChunk
 from app.shared.config.logging import get_logger
 from app.shared.config.settings import get_settings
 from app.shared.schemas import AskResponse, GapReport, Identity, TriggerSource
@@ -136,10 +139,6 @@ logger = get_logger(__name__)
 _GENERIC_FAILURE_MESSAGE = (
     "Something went wrong while processing this request. This has been logged."
 )
-
-# Same permission `core.knowledge.service` requires for its proposed-
-# documents review queue -- see `list_gap_reports`'s docstring.
-_GAP_REVIEW_PERMISSION = "knowledge:review"
 
 # Same permission code `core.observability.service.get_mcp_dashboard`
 # requires -- see `get_agent_execution_stats`'s docstring on why this is a
@@ -350,7 +349,9 @@ async def generate_postmortem(
     usage_handler = UsageMetadataCallbackHandler()
 
     try:
-        timeline_entries = await incidents_service.get_timeline(
+        # Only what belongs to this incident's own project: the draft is read
+        # by that project's people, whatever else the requester may see.
+        timeline_entries = await incidents_service.get_timeline_for_postmortem(
             session, actor, actor.organization_id, incident_id
         )
 
@@ -426,7 +427,7 @@ async def search_similar_incidents(
     the actual incident it came from -- `document_id` alone is only the
     retrieval-owned `documents` row, not `core.incidents.Incident.id`.
     """
-    filters = SearchFilters(organization_id=actor.organization_id)
+    filters = await search_filters(session, actor)
     return await retrieval_service.search(
         session, description, filters, top_k, "incidents", include_metadata=True
     )
@@ -493,7 +494,7 @@ async def search_recent_changes(
     `"conversations"` as two separate, source-labeled steps, keeps working
     unchanged.
     """
-    filters = SearchFilters(organization_id=actor.organization_id, repository=repository)
+    filters = await search_filters(session, actor, repository=repository)
     if collection is None:
         result_lists = [
             await retrieval_service.search(
@@ -553,7 +554,12 @@ async def get_question_history(
         limit=limit,
         offset=offset,
     )
-    return [AgentExecution.model_validate(row) for row in rows]
+    # `error_detail` is raw exception text, which can quote material gathered for
+    # the run -- material the asker may no longer be allowed to read.
+    return [
+        AgentExecution.model_validate(row).model_copy(update={"error_detail": None})
+        for row in rows
+    ]
 
 
 def _gap_report_to_schema(row: KnowledgeGapReport) -> GapReport:
@@ -662,9 +668,27 @@ async def list_gap_reports(session: AsyncSession, actor: Identity) -> list[GapRe
     persona) as the proposed-documents review queue, not something every
     employee should see by default.
     """
-    require_permission(actor, _GAP_REVIEW_PERMISSION)
+    await access_service.require_permission_everywhere(
+        session, actor, *access_service.CURATOR_VIEW_PERMISSIONS
+    )
     rows = await knowledge_gap_repository.list_open_gap_reports(session, actor.organization_id)
-    return [_gap_report_to_schema(row) for row in rows]
+    return [await _readable_gap_report(session, actor, row) for row in rows]
+
+
+async def _readable_gap_report(
+    session: AsyncSession, actor: Identity, row: KnowledgeGapReport
+) -> GapReport:
+    """The report, naming its related document only if this reader may read it."""
+    report = _gap_report_to_schema(row)
+    if report.related_document_id is None:
+        return report
+    if await knowledge_service.is_document_readable(session, actor, report.related_document_id):
+        return report
+    # Exactly what a report with no matching document looks like: "update the
+    # existing one" would reveal that there is one.
+    return report.model_copy(
+        update={"related_document_id": None, "suggested_action": "new_runbook"}
+    )
 
 
 async def dismiss_gap_report(
@@ -686,7 +710,9 @@ async def dismiss_gap_report(
     organizations" treatment `core.knowledge.service._get_owned_document`
     gives a cross-organization document id.
     """
-    require_permission(actor, _GAP_REVIEW_PERMISSION)
+    await access_service.require_permission_everywhere(
+        session, actor, *access_service.CURATOR_VIEW_PERMISSIONS
+    )
 
     updated = await knowledge_gap_repository.update_gap_report_status(
         session, gap_report_id, actor.organization_id, status="dismissed"
@@ -707,7 +733,7 @@ async def dismiss_gap_report(
         metadata={},
     )
     logger.info("gap_report_dismissed", gap_report_id=str(gap_report_id))
-    return _gap_report_to_schema(updated)
+    return await _readable_gap_report(session, actor, updated)
 
 
 async def get_agent_execution_stats(

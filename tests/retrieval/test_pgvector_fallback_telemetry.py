@@ -80,7 +80,7 @@ def obs(monkeypatch):
 
 
 def _filters(**kw) -> SearchFilters:
-    return SearchFilters(
+    return SearchFilters(grants=(), enforcement="off", 
         organization_id=kw.pop("organization_id", uuid.uuid4()),
         permission_codes=frozenset(),
         **kw,

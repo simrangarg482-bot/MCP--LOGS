@@ -19,12 +19,13 @@ generic/dynamic.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.incidents.schemas import IncidentFilter
 from app.database.models.core_models import Incident, IncidentTimeline, Postmortem
@@ -64,13 +65,19 @@ async def get_incident_by_id(session: AsyncSession, incident_id: uuid.UUID) -> I
 
 
 async def list_incidents(
-    session: AsyncSession, organization_id: uuid.UUID, query: IncidentFilter
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    query: IncidentFilter,
+    *,
+    project_ids: Collection[uuid.UUID],
 ) -> Sequence[Incident]:
-    """Return incidents belonging to `organization_id`, newest first,
-    filtered/paginated per `query`.
+    """Return incidents of `organization_id` in `project_ids`, newest first,
+    filtered/paginated per `query`. An empty collection returns nothing.
     """
-    stmt = select(Incident).where(Incident.organization_id == organization_id)
-
+    stmt = select(Incident).where(
+        Incident.organization_id == organization_id,
+        Incident.project_id.in_(list(project_ids)),
+    )
     if query.status is not None:
         stmt = stmt.where(Incident.status == query.status)
     if query.severity is not None:
@@ -82,6 +89,30 @@ async def list_incidents(
 
     result = await session.execute(stmt)
     return result.scalars().all()
+
+
+async def list_incident_project_ids(
+    session: AsyncSession, organization_id: uuid.UUID, incident_ids: Collection[uuid.UUID]
+) -> list[tuple[uuid.UUID, uuid.UUID]]:
+    """`(incident_id, project_id)` for the given incidents of one organization."""
+    if not incident_ids:
+        return []
+    stmt = select(Incident.id, Incident.project_id).where(
+        Incident.organization_id == organization_id, Incident.id.in_(list(incident_ids))
+    )
+    return [(row[0], row[1]) for row in (await session.execute(stmt)).all()]
+
+
+async def list_postmortem_incident_ids(
+    session: AsyncSession, organization_id: uuid.UUID, postmortem_ids: Collection[uuid.UUID]
+) -> dict[uuid.UUID, uuid.UUID]:
+    """`{postmortem_id: incident_id}` for the given postmortems of one organization."""
+    if not postmortem_ids:
+        return {}
+    stmt = select(Postmortem.id, Postmortem.incident_id).where(
+        Postmortem.organization_id == organization_id, Postmortem.id.in_(list(postmortem_ids))
+    )
+    return {row[0]: row[1] for row in (await session.execute(stmt)).all()}
 
 
 async def list_incidents_by_severity_since(
@@ -114,9 +145,9 @@ async def list_incidents_for_ingestion(
     organization_id: uuid.UUID,
     *,
     since: datetime | None,
-    offset: int,
+    after: tuple[datetime, uuid.UUID] | None = None,
     limit: int,
-) -> Sequence[tuple[Incident, str | None]]:
+) -> Sequence[tuple[Incident, str | None, datetime]]:
     """Return `(incident, resolution_root_cause)` pairs for
     `organization_id`, ordered oldest-last-modified-first, offset-paginated
     -- backs `app.ingestion.connectors.incidents.IncidentsConnector`, the
@@ -148,19 +179,22 @@ async def list_incidents_for_ingestion(
     """
     last_modified = func.greatest(Incident.updated_at, Postmortem.updated_at)
     stmt = (
-        select(Incident, Postmortem.root_cause)
+        select(Incident, Postmortem.root_cause, last_modified.label("last_modified"))
         .outerjoin(
             Postmortem,
             (Postmortem.incident_id == Incident.id)
             & (Postmortem.status.in_(("approved", "published"))),
         )
         .where(Incident.organization_id == organization_id, Incident.deleted_at.is_(None))
-        .order_by(last_modified.asc())
-        .offset(offset)
+        .order_by(last_modified.asc(), Incident.id.asc())
         .limit(limit)
     )
     if since is not None:
         stmt = stmt.where(last_modified >= since)
+    if after is not None:
+        # Keyset, not offset: rows changing during a sync cannot shift others
+        # past the cursor.
+        stmt = stmt.where(tuple_(last_modified, Incident.id) > tuple_(*after))
     result = await session.execute(stmt)
     return result.all()
 
@@ -275,9 +309,33 @@ async def get_postmortem_by_incident_id(
     draft, and to back a future `GET /incidents/{id}/postmortem`-style
     lookup.
     """
-    stmt = select(Postmortem).where(Postmortem.incident_id == incident_id)
+    # Nothing in the schema prevents two postmortems for one incident (creation is
+    # check-then-insert). If it ever happened, prefer a reviewed one, then the
+    # newest, instead of failing every read.
+    stmt = (
+        select(Postmortem)
+        .where(Postmortem.incident_id == incident_id)
+        .order_by(
+            Postmortem.status.in_(("approved", "published")).desc(),
+            Postmortem.created_at.desc(),
+        )
+        .limit(1)
+    )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
+
+
+async def lock_postmortem(session: AsyncSession, postmortem_id: uuid.UUID) -> Postmortem | None:
+    """The postmortem row, locked FOR UPDATE until the transaction ends. Serializes
+    every writer of its action items.
+    """
+    stmt = (
+        select(Postmortem)
+        .where(Postmortem.id == postmortem_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
 
 
 async def list_postmortems_by_organization(
@@ -286,23 +344,27 @@ async def list_postmortems_by_organization(
     *,
     statuses: Sequence[str],
     limit: int,
+    incident_filter: ColumnElement[bool],
 ) -> Sequence[Postmortem]:
     """Return the most recent postmortems for `organization_id` whose
-    `status` is in `statuses`, newest first.
+    `status` is in `statuses` and whose incident matches `incident_filter`,
+    newest first. The filter is applied before the limit.
 
     Backs the Investigation Agent's "existing postmortems" evidence source there
     is no embedding-based search over postmortems (`retrieval_models.py`'s
     own module docstring: no "incidents"/postmortem collection exists yet),
     so this is a plain recency-ordered list, not a relevance-ranked one.
-    Organization-scoped, not project-scoped: `postmortems` has no
-    `project_id` column (DATABASE_DESIGN.md's original schema never gave it
-    one), and a precedent from one project's incident can still be useful
-    investigative context for another project's, unlike retrieval's
-    per-project chunk filtering.
+    `postmortems` has no `project_id` column, so the project rule is applied
+    through the incident join.
     """
     stmt = (
         select(Postmortem)
-        .where(Postmortem.organization_id == organization_id, Postmortem.status.in_(statuses))
+        .join(Incident, Incident.id == Postmortem.incident_id)
+        .where(
+            Postmortem.organization_id == organization_id,
+            Postmortem.status.in_(statuses),
+            incident_filter,
+        )
         .order_by(Postmortem.created_at.desc())
         .limit(limit)
     )
@@ -316,40 +378,26 @@ async def list_postmortems_for_ingestion(
     *,
     statuses: Sequence[str],
     since: datetime | None = None,
-    offset: int = 0,
+    after: tuple[datetime, uuid.UUID] | None = None,
     limit: int,
 ) -> Sequence[Postmortem]:
-    """Return postmortems for `organization_id` whose `status` is in
-    `statuses`, oldest-`created_at`-first, offset-paginated -- backs the
-    Milestone 9 runbooks/incident-report ingestion connector
-    (`app.ingestion.connectors.runbooks`), NOT the Investigation Agent's
-    evidence source above (that one is `list_postmortems_by_organization`:
-    newest-first, no pagination, a small fixed `limit` -- a fundamentally
-    different access pattern: "give me recent context" vs. "walk everything,
-    resumably, oldest first" ).
+    """Postmortems of `organization_id` in `statuses`, oldest modification first,
+    for the runbooks ingestion connector.
 
-    Ascending order, not descending: matches every other Milestone 9
-    connector's own "ORDER BY ... ASC" incremental-sync convention
-    (`JiraConnector`'s WIQL, `AzureDevOpsConnector`'s WIQL, `ConfluenceConnector`'s
-    CQL), so a paginated walk started today and resumed tomorrow sees stable,
-    non-overlapping pages.
-
-    Offset-based, not keyset-based: postmortem approval is a rare,
-    human-gated event (one per resolved incident, not a high-volume stream),
-    so the usual "a concurrent insert shifts the window" offset-pagination
-    risk is a low-priority, documented tradeoff here, not a correctness-
-    critical gap -- unlike a chat/commit-firehose source, which is why
-    those connectors don't use plain offsets.
+    Filtered and ordered by `updated_at`: a postmortem is usually approved well
+    after it is created, and an incremental sync keyed on creation time would
+    never see the approval. Paged by `(updated_at, id)` keyset.
     """
     stmt = (
         select(Postmortem)
         .where(Postmortem.organization_id == organization_id, Postmortem.status.in_(statuses))
-        .order_by(Postmortem.created_at.asc())
-        .offset(offset)
+        .order_by(Postmortem.updated_at.asc(), Postmortem.id.asc())
         .limit(limit)
     )
     if since is not None:
-        stmt = stmt.where(Postmortem.created_at >= since)
+        stmt = stmt.where(Postmortem.updated_at >= since)
+    if after is not None:
+        stmt = stmt.where(tuple_(Postmortem.updated_at, Postmortem.id) > tuple_(*after))
     result = await session.execute(stmt)
     return result.scalars().all()
 

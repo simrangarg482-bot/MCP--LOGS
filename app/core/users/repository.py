@@ -15,7 +15,7 @@ from collections.abc import Sequence
 
 from datetime import datetime
 
-from sqlalchemy import exists, func, or_, select, text, update
+from sqlalchemy import and_, exists, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.users.permissions import ASSIGNABLE_PERMISSIONS
@@ -400,6 +400,36 @@ async def insert_user_role(
     await session.flush()
 
 
+async def list_member_summaries(
+    session: AsyncSession, organization_id: uuid.UUID, user_ids: Sequence[uuid.UUID]
+) -> dict[uuid.UUID, tuple[str, bool]]:
+    """`{user_id: (display_name, is_active_member)}` for people who hold, or have
+    a membership state in, `organization_id`. Others are absent -- a name is
+    never resolved across organizations. Needs the tenant context.
+    """
+    if not user_ids:
+        return {}
+    holds_role = exists().where(
+        UserRole.user_id == User.id, UserRole.organization_id == organization_id
+    )
+    has_state = exists().where(
+        OrganizationMemberState.user_id == User.id,
+        OrganizationMemberState.organization_id == organization_id,
+    )
+    deactivated = exists().where(
+        OrganizationMemberState.user_id == User.id,
+        OrganizationMemberState.organization_id == organization_id,
+        OrganizationMemberState.status == "deactivated",
+    )
+    stmt = select(
+        User.id,
+        User.display_name,
+        and_(User.is_active, holds_role, ~deactivated).label("active"),
+    ).where(User.id.in_(list(user_ids)), or_(holds_role, has_state))
+    rows = (await session.execute(stmt)).all()
+    return {row.id: (row.display_name, bool(row.active)) for row in rows}
+
+
 async def get_permission_codes(
     session: AsyncSession, user_id: uuid.UUID, organization_id: uuid.UUID
 ) -> set[str]:
@@ -430,13 +460,19 @@ async def get_project_permission_map(
     session: AsyncSession, user_id: uuid.UUID, organization_id: uuid.UUID
 ) -> dict[uuid.UUID, frozenset[str]]:
 
-    """Return a user's permission codes grouped by project within an organization."""
+    """Return a user's permission codes grouped by project within an organization.
+
+    There is an entry for EVERY membership. A role that grants nothing yields an
+    empty set, which denies everything on that project: an entry replaces the
+    organization-level rights (`Identity.has_permission`), so dropping an empty
+    one would silently hand those rights back. Hence the outer joins.
+    """
 
     stmt = (
         select(ProjectMembership.project_id, Permission.code)
         .join(Project, Project.id == ProjectMembership.project_id)
-        .join(RolePermission, RolePermission.role_id == ProjectMembership.role_id)
-        .join(Permission, Permission.id == RolePermission.permission_id)
+        .outerjoin(RolePermission, RolePermission.role_id == ProjectMembership.role_id)
+        .outerjoin(Permission, Permission.id == RolePermission.permission_id)
         .where(
             ProjectMembership.user_id == user_id,
             Project.organization_id == organization_id,
@@ -447,7 +483,9 @@ async def get_project_permission_map(
 
     grouped: dict[uuid.UUID, set[str]] = {}
     for project_id, code in result.all():
-        grouped.setdefault(project_id, set()).add(code)
+        codes = grouped.setdefault(project_id, set())
+        if code is not None:
+            codes.add(code)
     return {project_id: frozenset(codes) for project_id, codes in grouped.items()}
 
 

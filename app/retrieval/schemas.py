@@ -18,6 +18,7 @@ import uuid
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import Select
 
 # One collection per content category (PROJECT_PLAN.md section 8.2), mapping
 # 1:1 onto `app.ingestion.processors.chunking.ContentType` ("document" ->
@@ -63,6 +64,15 @@ def validate_top_k(top_k: int) -> int:
     return top_k
 
 
+class AccessGrant(BaseModel):
+    """Documents requiring `permission_code` are readable in `project_ids`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    permission_code: str
+    project_ids: frozenset[uuid.UUID]
+
+
 class SearchFilters(BaseModel):
     """The hard constraints applied *on the search query itself*
     (PROJECT_PLAN.md section 5.4-5.5), never as a post-filter on results.
@@ -75,11 +85,34 @@ class SearchFilters(BaseModel):
     (denormalized) `acl_permission_code`: a chunk with `acl_permission_code
     = None` is unrestricted; one with a code set requires that code to be
     present in this set (ENGINEERING_DECISIONS.md #007).
+
+    `grants` is what the search may return, and is REQUIRED so that no caller
+    searches without deciding it. With `enforcement="enforce"` (the default) a
+    result needs, on the document row, one grant's permission code AND one of
+    that grant's projects; no grants means no results, and a document without a
+    code, or quarantined, matches nothing. `"off"` and `"report"` are the
+    rollout stages: grants are not applied (`report` logs what they would have
+    removed) and `permission_codes` governs as before. Quarantined documents are
+    hidden in every mode.
+
+    `denied_project_ids` are projects on which the caller is explicitly denied
+    everything. Their documents are excluded in every mode, and so are documents
+    without a trusted permission code, which might belong to one of them.
+    Incident and postmortem documents are the exception: only the live incident
+    decides those, through `excluded_documents`, which the caller must then set.
+
+    `excluded_documents`, when set, is a query selecting document ids that must
+    not be returned. Like every other constraint here it is part of the search
+    query itself, so excluded content affects neither ranking, limits nor
+    similarity scores. What goes into it is the caller's decision.
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
     organization_id: uuid.UUID
+    grants: tuple[AccessGrant, ...]
+    enforcement: Literal["off", "report", "enforce"] = "enforce"
+    #: Optional extra narrowing only; never widens what `grants` allows.
     project_ids: list[uuid.UUID] | None = None
     permission_codes: frozenset[str] = Field(default_factory=frozenset)
     # Restricts results to one GitHub repo (`"owner/name"`, matching
@@ -88,6 +121,8 @@ class SearchFilters(BaseModel):
     # if this is set while searching any other collection, since no other
     # collection's table carries a `repo_full_name` column to filter on.
     repository: str | None = None
+    excluded_documents: Select | None = None
+    denied_project_ids: frozenset[uuid.UUID] = Field(default_factory=frozenset)
 
 
 class UpsertChunk(BaseModel):

@@ -88,6 +88,13 @@ def _patch_rows(monkeypatch, rows: list[_Row]) -> dict[str, int]:
     monkeypatch.setattr(
         tenancy_service.repository, "list_connector_configs", fake_list_connector_configs
     )
+
+    async def fake_get_default_project(session, organization_id):
+        return None
+
+    monkeypatch.setattr(
+        tenancy_service.repository, "get_default_project", fake_get_default_project
+    )
     return calls
 
 

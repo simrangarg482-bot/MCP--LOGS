@@ -130,6 +130,13 @@ async def env(monkeypatch):
                     ),
                     {"i": pid, "o": oid, "n": name},
                 )
+            await session.execute(
+                text(
+                    "INSERT INTO connector_configs (id, organization_id, source, credential_ref, config, status) "
+                    "VALUES (:i, :o, 'confluence', 'x', '{}', 'active')"
+                ),
+                {"i": _CONNECTOR_ID, "o": org_id},
+            )
             await session.commit()
 
         state = _Env(embed_delay=0.0, fail_embedding=False)
@@ -158,6 +165,9 @@ async def env(monkeypatch):
         await admin.dispose()
 
 
+_CONNECTOR_ID = uuid.uuid4()
+
+
 class _Connector:
     def __init__(self, source: str) -> None:
         self.source_name = source
@@ -184,7 +194,7 @@ async def ingest(env, content, *, source="confluence", external_id="doc-1", meta
             organization_id=env.org_id,
             connector=_Connector(source),
             raw_item={"id": external_id, "content": content, "metadata": metadata or {}},
-            resolved_config=SimpleNamespace(organization_id=env.org_id),
+            resolved_config=SimpleNamespace(organization_id=env.org_id, connector_config_id=_CONNECTOR_ID),
             project_id=env.project_id,
         )
         await session.commit()
@@ -217,7 +227,7 @@ async def chunk_counts(env, document_id):
 
 
 def _filters(env) -> SearchFilters:
-    return SearchFilters(organization_id=env.org_id, permission_codes=frozenset())
+    return SearchFilters(grants=(), enforcement="off", organization_id=env.org_id, permission_codes=frozenset())
 
 
 # --- normal update ------------------------------------------------------------
@@ -309,6 +319,8 @@ async def test_search_never_returns_chunks_of_a_superseded_version(env):
 
 
 async def test_knowledge_browse_lists_only_current_versions(env):
+    from sqlalchemy import true
+
     from app.core.knowledge import repository as knowledge_repository
 
     await ingest(env, A)
@@ -318,7 +330,9 @@ async def test_knowledge_browse_lists_only_current_versions(env):
 
     async with env.factory() as session:
         await set_tenant_context(session, env.org_id)
-        listed = await knowledge_repository.list_published_documents(session, env.org_id)
+        listed = await knowledge_repository.list_published_documents(
+            session, env.org_id, readable=true()  # who may read is covered in tests/security
+        )
         by_id = await knowledge_repository.get_document_by_id(session, rows[0].id)
 
     assert [d.id for d in listed] == [rows[-1].id]

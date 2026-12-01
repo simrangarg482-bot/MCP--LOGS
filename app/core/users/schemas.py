@@ -33,6 +33,16 @@ class Role(BaseModel):
     description: str | None = None
 
 
+class ProjectPermissions(BaseModel):
+    """A project membership override: these codes replace the organization-level
+    ones on that project (none of them means blocked)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    project_id: uuid.UUID
+    permissions: tuple[str, ...] = ()
+
+
 class UserProfile(BaseModel):
     """A user together with their resolved access.
 
@@ -54,6 +64,7 @@ class UserProfile(BaseModel):
     membership_source: str | None = None
     roles: tuple[str, ...] = ()
     permissions: tuple[str, ...] = ()
+    project_permissions: tuple[ProjectPermissions, ...] = ()
     created_at: datetime
     updated_at: datetime
 

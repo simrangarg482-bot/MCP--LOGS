@@ -21,8 +21,11 @@ _MIGRATION = (
 )
 
 
-def _migration():
-    spec = importlib.util.spec_from_file_location("roles_migration", _MIGRATION)
+_KNOWLEDGE_READ_MIGRATION = _MIGRATION.with_name("c8e2f4a6b1d3_knowledge_read_permission.py")
+
+
+def _migration(path: Path = _MIGRATION):
+    spec = importlib.util.spec_from_file_location("roles_migration", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -48,11 +51,14 @@ def test_catalog_and_migration_have_not_drifted_apart() -> None:
     """Built-in roles are immutable at runtime, so a new permission needs a
     migration: this fails the moment code and migration disagree."""
     migration = _migration()
-    assert {code for code, _ in migration._PERMISSIONS} == catalog.ASSIGNABLE_PERMISSION_CODES
+    # c8e2f4a6b1d3 adds one code and grants it to every role that had any permission,
+    # which includes the built-in admin role and the starter roles.
+    added = _migration(_KNOWLEDGE_READ_MIGRATION)._CODE
+    assert {code for code, _ in migration._PERMISSIONS} | {added} == catalog.ASSIGNABLE_PERMISSION_CODES
     code_templates = {
         t.name: (t.description, set(t.permissions)) for t in catalog.DEFAULT_ROLE_TEMPLATES
     }
-    migration_templates = {n: (d, set(c)) for n, d, c in migration._STARTER_ROLES}
+    migration_templates = {n: (d, set(c) | {added}) for n, d, c in migration._STARTER_ROLES}
     assert migration_templates == code_templates
     assert migration._ADMIN_NAME == catalog.BUILTIN_ADMIN_ROLE_NAME
 

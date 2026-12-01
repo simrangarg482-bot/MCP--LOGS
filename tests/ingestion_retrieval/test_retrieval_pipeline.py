@@ -106,7 +106,7 @@ async def _introspect(question: str, organization_id: uuid.UUID) -> dict:
         rewritten = await rewrite_query(
             session, query=question, incident_id=None, actor=actor, llm=llm, retry_count={}
         )
-        filters = SearchFilters(organization_id=organization_id, permission_codes=frozenset())
+        filters = SearchFilters(grants=(), enforcement="off", organization_id=organization_id, permission_codes=frozenset())
         # Keep introspection aligned with the production Retrieval Agent's
         # latency-tuned 24-candidate / 12-context budget.
         candidates = await retrieval_service.search(session, rewritten, filters, 24)

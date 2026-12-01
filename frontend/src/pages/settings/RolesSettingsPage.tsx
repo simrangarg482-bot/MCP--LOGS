@@ -137,6 +137,12 @@ function RoleEditorModal({ state, catalog, myPermissions, onClose }: RoleEditorM
             grantable={myPermissions}
           />
         </div>
+        {!readOnly && Boolean(role?.projectMembershipCount) && (
+          <p className="flex items-start gap-2 rounded-lg border border-warning-border bg-warning-subtle px-3 py-2 text-xs text-warning">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            Also used for project access ({role?.projectMembershipCount} memberships). Changes apply there too.
+          </p>
+        )}
         {grantingAdmin && !readOnly && (
           <p className="flex items-start gap-2 rounded-lg border border-warning-border bg-warning-subtle px-3 py-2 text-xs text-warning">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -248,7 +254,18 @@ export function RolesSettingsPage() {
         </span>
       ),
     },
-    { key: "memberCount", header: "Members", render: (row) => row.memberCount },
+    {
+      key: "memberCount",
+      header: "Members",
+      render: (row) => (
+        <span>
+          {row.memberCount}
+          {row.projectMembershipCount ? (
+            <span className="block text-xs text-ink-subtle">{row.projectMembershipCount} on projects</span>
+          ) : null}
+        </span>
+      ),
+    },
     {
       key: "actions",
       header: "",
@@ -265,8 +282,12 @@ export function RolesSettingsPage() {
             <Button
               size="sm"
               variant="danger"
-              disabled={row.memberCount > 0}
-              title={row.memberCount > 0 ? "Remove this role from its members first" : undefined}
+              disabled={row.memberCount > 0 || Boolean(row.projectMembershipCount)}
+              title={
+                row.memberCount > 0 || row.projectMembershipCount
+                  ? "Remove this role from its members and projects first"
+                  : undefined
+              }
               onClick={() => setDeleteTarget(row)}
             >
               Delete

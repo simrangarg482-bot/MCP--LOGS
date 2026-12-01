@@ -18,7 +18,7 @@ import pytest
 from app.retrieval import service
 from app.retrieval.schemas import ScoredChunk, SearchFilters
 
-_FILTERS = SearchFilters(organization_id=uuid.uuid4())
+_FILTERS = SearchFilters(grants=(), enforcement="off", organization_id=uuid.uuid4())
 
 
 def _chunk(content: str, score: float, collection: str = "documentation") -> ScoredChunk:

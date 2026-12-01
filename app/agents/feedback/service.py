@@ -37,9 +37,9 @@ from app.agents.feedback.schemas import (
     FeedbackInsights,
     FeedbackSubmit,
 )
+from app.core.access import service as access_service
 from app.core.audit.service import record_audit_event
 from app.core.exceptions import ConflictError, NotFoundError, PermissionDeniedError
-from app.core.users.service import require_permission
 from app.retrieval import embedding
 from app.shared.config.logging import get_logger
 from app.shared.config.settings import get_settings
@@ -49,10 +49,6 @@ logger = get_logger(__name__)
 
 #: Executions whose output is an answer a person can judge.
 RATEABLE_AGENTS = frozenset({"answer_question", "triage_incident"})
-
-#: Same permission that gates the knowledge review queue and gap reports --
-#: the people who curate knowledge quality are the ones who read this.
-_INSIGHTS_PERMISSION = "knowledge:review"
 
 #: Insights work on a bounded recent slice, never an unbounded scan.
 _INSIGHTS_ROW_LIMIT = 500
@@ -171,8 +167,14 @@ async def get_my_feedback(
 async def get_insights(
     session: AsyncSession, actor: Identity, *, window_days: int = 30
 ) -> FeedbackInsights:
-    """Aggregate view for knowledge curators. Read-only; see `patterns`."""
-    require_permission(actor, _INSIGHTS_PERMISSION)
+    """Aggregate view for knowledge curators. Read-only; see `patterns`.
+
+    It quotes other users' questions, which may concern anything they could
+    read, so it needs review and read access on every project.
+    """
+    await access_service.require_permission_everywhere(
+        session, actor, *access_service.CURATOR_VIEW_PERMISSIONS
+    )
     window_days = max(1, min(window_days, _MAX_WINDOW_DAYS))
     since = datetime.now(UTC) - timedelta(days=window_days)
     rows = await repository.list_feedback_with_executions(

@@ -20,6 +20,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from sqlalchemy import true
 
 from app.core.memory import repository
 
@@ -86,6 +87,7 @@ async def test_recall_is_scoped_to_the_organization():
         organization_id=organization_id,
         actor_user_id=uuid.uuid4(),
         allowed_project_ids=[],
+        source_readable=true(),
         query_embedding=_EMBEDDING,
         limit=5,
     )
@@ -103,6 +105,7 @@ async def test_recall_excludes_non_active_memories():
         organization_id=uuid.uuid4(),
         actor_user_id=uuid.uuid4(),
         allowed_project_ids=[],
+        source_readable=true(),
         query_embedding=_EMBEDDING,
         limit=5,
     )
@@ -124,6 +127,7 @@ async def test_user_scoped_memory_is_filtered_to_the_requesting_user():
         organization_id=uuid.uuid4(),
         actor_user_id=actor_user_id,
         allowed_project_ids=[],
+        source_readable=true(),
         query_embedding=_EMBEDDING,
         limit=5,
     )
@@ -145,6 +149,7 @@ async def test_another_users_id_never_appears_in_the_query():
         organization_id=uuid.uuid4(),
         actor_user_id=actor_user_id,
         allowed_project_ids=[],
+        source_readable=true(),
         query_embedding=_EMBEDDING,
         limit=5,
     )
@@ -164,6 +169,7 @@ async def test_agent_identity_with_no_user_id_gets_no_user_scoped_branch():
         organization_id=uuid.uuid4(),
         actor_user_id=None,
         allowed_project_ids=[project_id],
+        source_readable=true(),
         query_embedding=_EMBEDDING,
         limit=5,
     )
@@ -185,6 +191,7 @@ async def test_project_scoped_memory_is_limited_to_permitted_projects():
         organization_id=uuid.uuid4(),
         actor_user_id=uuid.uuid4(),
         allowed_project_ids=[allowed],
+        source_readable=true(),
         query_embedding=_EMBEDDING,
         limit=5,
     )
@@ -204,6 +211,7 @@ async def test_no_eligible_scope_yields_an_impossible_predicate():
         organization_id=uuid.uuid4(),
         actor_user_id=None,
         allowed_project_ids=[],
+        source_readable=true(),
         query_embedding=_EMBEDDING,
         limit=5,
     )
@@ -230,6 +238,7 @@ async def test_authorization_and_ordering_are_in_the_same_statement():
         organization_id=organization_id,
         actor_user_id=actor_user_id,
         allowed_project_ids=[],
+        source_readable=true(),
         query_embedding=_EMBEDDING,
         limit=3,
     )
@@ -254,6 +263,7 @@ async def test_recall_respects_the_limit():
         organization_id=uuid.uuid4(),
         actor_user_id=uuid.uuid4(),
         allowed_project_ids=[],
+        source_readable=true(),
         query_embedding=_EMBEDDING,
         limit=7,
     )
@@ -276,6 +286,7 @@ async def test_list_visible_uses_the_same_isolation_as_recall():
         organization_id=organization_id,
         actor_user_id=actor_user_id,
         allowed_project_ids=[],
+        source_readable=true(),
         limit=10,
         offset=0,
     )
@@ -299,6 +310,7 @@ async def test_get_visible_filters_rather_than_fetching_by_primary_key():
         organization_id=organization_id,
         actor_user_id=actor_user_id,
         allowed_project_ids=[],
+        source_readable=true(),
     )
     sql = _compile(session.statements[0])
     assert _contains_uuid(sql, memory_id)

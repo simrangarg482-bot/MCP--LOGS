@@ -19,7 +19,8 @@ Severity = Literal["low", "medium", "high", "critical"]
 IncidentStatus = Literal["open", "investigating", "resolved", "closed"]
 PostmortemStatus = Literal["draft", "in_review", "approved", "published"]
 DocumentStatus = Literal["proposed", "published"]
-ActionItemStatus = Literal["open", "in_progress", "done"]
+# "done" is displayed as "Completed"; "cancelled" is set only through the action-item ledger.
+ActionItemStatus = Literal["open", "in_progress", "done", "cancelled"]
 # DATABASE_DESIGN.md: ingestion_jobs.status. `failed_stage` (a separate free-text
 # field, not part of this vocabulary) records *which* pipeline stage failed when
 # status == "failed", per PROJECT_PLAN.md section 4.5's resume-from-stage design.

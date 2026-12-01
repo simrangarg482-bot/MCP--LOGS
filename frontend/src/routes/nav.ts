@@ -23,6 +23,8 @@ export interface NavItem {
   // Phase 1's tenancy:manage/knowledge:review fixes). Omit for pages with
   // no such gate. UX only -- the backend re-checks regardless.
   permission?: string;
+  // The permission also counts when held on a single project.
+  anyProject?: boolean;
 }
 
 export const PRIMARY_NAV: NavItem[] = [
@@ -30,7 +32,7 @@ export const PRIMARY_NAV: NavItem[] = [
   { label: "Dashboard", path: "/dashboard", icon: LayoutDashboard },
   { label: "Incidents", path: "/incidents", icon: AlertCircle },
   { label: "Knowledge", path: "/knowledge", icon: BookOpen },
-  { label: "Knowledge Review", path: "/knowledge/review", icon: BookOpenCheck, permission: "knowledge:review" },
+  { label: "Knowledge Review", path: "/knowledge/review", icon: BookOpenCheck, permission: "knowledge:review", anyProject: true },
   { label: "Knowledge Gaps", path: "/knowledge-gaps", icon: Lightbulb, permission: "knowledge:review" },
   { label: "Search", path: "/search", icon: Search },
   { label: "Connectors", path: "/connectors", icon: Plug, permission: "tenancy:manage" },

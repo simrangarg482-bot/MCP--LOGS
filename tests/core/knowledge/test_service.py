@@ -37,8 +37,18 @@ class _FakeRow:
         self.source: str = kwargs.get("source", "manual")  # type: ignore[assignment]
         self.source_url: str | None = kwargs.get("source_url")
         self.deleted_at = kwargs.get("deleted_at")
+        self.superseded_at = kwargs.get("superseded_at")
+        self.external_id: str = kwargs.get("external_id", "ext-1")  # type: ignore[assignment]
+        self.acl_permission_code: str | None = kwargs.get("acl_permission_code")
         self.created_at = kwargs.get("created_at", now)
         self.updated_at = kwargs.get("updated_at", now)
+
+
+def _no_metadata(monkeypatch) -> None:
+    async def fake_get_metadata_value(session, document_id, key):
+        return None
+
+    monkeypatch.setattr(knowledge_service.repository, "get_metadata_value", fake_get_metadata_value)
 
 
 def _reviewer(organization_id: uuid.UUID) -> Identity:
@@ -57,7 +67,9 @@ def _non_reviewer(organization_id: uuid.UUID) -> Identity:
 
 @pytest.mark.asyncio
 async def test_propose_document_stores_content_as_metadata(monkeypatch) -> None:
-    actor = _non_reviewer(uuid.uuid4())
+    actor = _non_reviewer(uuid.uuid4()).model_copy(
+        update={"permissions": frozenset({"knowledge:read"})}
+    )
     row = _FakeRow(organization_id=actor.organization_id)
     inserted_metadata: list[dict[str, object]] = []
 
@@ -82,6 +94,13 @@ async def test_propose_document_stores_content_as_metadata(monkeypatch) -> None:
     monkeypatch.setattr(knowledge_service.repository, "get_metadata_value", fake_get_metadata_value)
     monkeypatch.setattr(knowledge_service, "record_audit_event", fake_record_audit_event)
 
+    async def fake_require_project(session, organization_id, project_id):
+        assert (organization_id, project_id) == (actor.organization_id, row.project_id)
+
+    monkeypatch.setattr(
+        knowledge_service.tenancy_service, "require_project_in_organization", fake_require_project
+    )
+
     data = DocumentProposalCreate(
         title="Checkout 500 runbook",
         content="Restart the checkout service and clear the queue.",
@@ -105,7 +124,7 @@ async def test_propose_document_denies_cross_organization() -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_document_denies_unpublished_without_review_permission(monkeypatch) -> None:
+async def test_get_document_hides_unpublished_without_review_permission(monkeypatch) -> None:
     actor = _non_reviewer(uuid.uuid4())
     row = _FakeRow(organization_id=actor.organization_id, status="proposed")
 
@@ -118,7 +137,7 @@ async def test_get_document_denies_unpublished_without_review_permission(monkeyp
     monkeypatch.setattr(knowledge_service.repository, "get_document_by_id", fake_get_document_by_id)
     monkeypatch.setattr(knowledge_service.repository, "get_metadata_value", fake_get_metadata_value)
 
-    with pytest.raises(PermissionDeniedError):
+    with pytest.raises(NotFoundError):
         await knowledge_service.get_document(None, actor, actor.organization_id, row.id)
 
 
@@ -205,6 +224,13 @@ async def test_publish_document_transitions_status_and_upserts_chunk(monkeypatch
     monkeypatch.setattr(knowledge_service.retrieval_service, "upsert", fake_upsert)
     monkeypatch.setattr(knowledge_service, "record_audit_event", fake_record_audit_event)
 
+
+    async def fake_set_document_access(session, document_id, *, project_id, acl_permission_code):
+        assert (document_id, project_id, acl_permission_code) == (row.id, row.project_id, "knowledge:read")
+
+    monkeypatch.setattr(
+        knowledge_service.repository, "set_document_access", fake_set_document_access
+    )
     document = await knowledge_service.publish_document(None, actor, organization_id, row.id)
 
     assert document.status == "published"
@@ -222,6 +248,7 @@ async def test_publish_document_rejects_already_published(monkeypatch) -> None:
     async def fake_get_document_by_id(session, document_id):
         return row
 
+    _no_metadata(monkeypatch)
     monkeypatch.setattr(knowledge_service.repository, "get_document_by_id", fake_get_document_by_id)
 
     with pytest.raises(ConflictError):
@@ -395,6 +422,7 @@ async def test_update_document_rejects_already_published(monkeypatch) -> None:
     async def fake_get_document_by_id(session, document_id):
         return row
 
+    _no_metadata(monkeypatch)
     monkeypatch.setattr(knowledge_service.repository, "get_document_by_id", fake_get_document_by_id)
 
     with pytest.raises(ConflictError):
@@ -404,7 +432,7 @@ async def test_update_document_rejects_already_published(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_update_document_denies_without_review_permission(monkeypatch) -> None:
+async def test_update_document_hides_a_proposal_without_review_permission(monkeypatch) -> None:
     organization_id = uuid.uuid4()
     actor = _non_reviewer(organization_id)
     row = _FakeRow(organization_id=organization_id, status="proposed")
@@ -412,9 +440,10 @@ async def test_update_document_denies_without_review_permission(monkeypatch) -> 
     async def fake_get_document_by_id(session, document_id):
         return row
 
+    _no_metadata(monkeypatch)
     monkeypatch.setattr(knowledge_service.repository, "get_document_by_id", fake_get_document_by_id)
 
-    with pytest.raises(PermissionDeniedError):
+    with pytest.raises(NotFoundError):
         await knowledge_service.update_document(
             None, actor, organization_id, row.id, DocumentUpdate(title="New title")
         )
@@ -446,11 +475,36 @@ async def test_update_document_project_scoped_permission_denies_for_different_pr
     async def fake_get_document_by_id(session, document_id):
         return row
 
+    _no_metadata(monkeypatch)
+    monkeypatch.setattr(knowledge_service.repository, "get_document_by_id", fake_get_document_by_id)
+
+    with pytest.raises(NotFoundError):
+        await knowledge_service.update_document(
+            None, actor, organization_id, row.id, DocumentUpdate(title="New title")
+        )
+
+
+@pytest.mark.asyncio
+async def test_update_document_is_forbidden_to_someone_who_can_only_read_it(monkeypatch) -> None:
+    """403 is reserved for callers who can already see the document."""
+    actor = _non_reviewer(uuid.uuid4()).model_copy(
+        update={"permissions": frozenset({"knowledge:read"})}
+    )
+    row = _FakeRow(
+        organization_id=actor.organization_id,
+        status="published",
+        acl_permission_code="knowledge:read",
+    )
+
+    async def fake_get_document_by_id(session, document_id):
+        return row
+
+    _no_metadata(monkeypatch)
     monkeypatch.setattr(knowledge_service.repository, "get_document_by_id", fake_get_document_by_id)
 
     with pytest.raises(PermissionDeniedError):
         await knowledge_service.update_document(
-            None, actor, organization_id, row.id, DocumentUpdate(title="New title")
+            None, actor, actor.organization_id, row.id, DocumentUpdate(title="New title")
         )
 
 
@@ -468,7 +522,7 @@ async def test_list_published_documents_threads_limit_and_offset(monkeypatch) ->
     actor = _non_reviewer(organization_id)
     captured: dict[str, object] = {}
 
-    async def fake_list_published_documents(session, org_id, *, source, updated_since, limit, offset):
+    async def fake_list_published_documents(session, org_id, *, source, updated_since, limit, offset, readable):
         captured["limit"] = limit
         captured["offset"] = offset
         return []
@@ -488,7 +542,7 @@ async def test_list_published_documents_defaults_to_fifty_and_zero(monkeypatch) 
     actor = _non_reviewer(organization_id)
     captured: dict[str, object] = {}
 
-    async def fake_list_published_documents(session, org_id, *, source, updated_since, limit, offset):
+    async def fake_list_published_documents(session, org_id, *, source, updated_since, limit, offset, readable):
         captured["limit"] = limit
         captured["offset"] = offset
         return []

@@ -65,6 +65,7 @@ def repo(monkeypatch):
             "invitations": 1,
             "incidents_reported": 7,
             "user_private_memory": 4,
+            "open_action_items": 2,
         },
         "calls": [],
         "revoked_sessions": 0,
@@ -177,11 +178,23 @@ def repo(monkeypatch):
         lambda s, u, o: _count("user_private_memory"),
     )
 
+    # Prevention Ledger: a departing person is removed as owner of unfinished items.
+    monkeypatch.setattr(
+        privacy_service.action_items_service, "count_open_items_owned_by",
+        lambda s, u, o: _count("open_action_items"),
+    )
+
     def _mutation(name, rows):
         async def _fn(*args, **kwargs):
             state["calls"].append(name)  # type: ignore[union-attr]
             return rows
         return _fn
+
+    monkeypatch.setattr(
+        privacy_service.action_items_service,
+        "unassign_departed_owner",
+        _mutation("unassign_departed_owner", 2),
+    )
 
     monkeypatch.setattr(
         privacy_service.repository, "delete_refresh_tokens", _mutation("delete_refresh_tokens", 3)
@@ -346,7 +359,12 @@ async def test_plan_classifies_user_record_and_telemetry_as_anonymize(repo):
     actor = _admin(uuid.uuid4())
     plan = await privacy_service.plan_user_data_deletion(None, actor, uuid.uuid4())
     anon = {s.category for s in plan.anonymize_steps}
-    assert anon == {"agent_execution_history", "invitations_received", "user_record"}
+    assert anon == {
+        "agent_execution_history",
+        "action_item_ownership",
+        "invitations_received",
+        "user_record",
+    }
 
 
 @pytest.mark.asyncio
@@ -356,8 +374,8 @@ async def test_plan_counts_exclude_retained_rows_from_blast_radius(repo):
     actor = _admin(uuid.uuid4())
     plan = await privacy_service.plan_user_data_deletion(None, actor, uuid.uuid4())
     # 3 tokens + 1 role + 2 memberships + 1 mapping + 40 executions
-    # + 4 private memories + 1 invite + 1 user
-    assert plan.total_rows_affected == 59
+    # + 4 private memories + 1 invite + 1 user + 2 unfinished action items
+    assert plan.total_rows_affected == 61
 
 
 @pytest.mark.asyncio
@@ -388,6 +406,7 @@ async def test_execute_completes_and_runs_every_mutation(repo):
         "anonymize_agent_executions",
         "delete_mcp_requests",
         "hard_delete_user_scoped_memory",
+        "unassign_departed_owner",
         "anonymize_invitations_for_email",
         "anonymize_user_record",
         "delete_user_roles",
@@ -408,7 +427,7 @@ async def test_execute_reports_row_counts_split_by_action(repo):
     actor = _admin(uuid.uuid4())
     result = await privacy_service.execute_user_data_deletion(None, actor, uuid.uuid4())
     assert result.hard_deleted_row_count == 3 + 1 + 2 + 1 + 6 + 4
-    assert result.anonymized_row_count == 40 + 1 + 1
+    assert result.anonymized_row_count == 40 + 2 + 1 + 1
 
 
 # --- audit -----------------------------------------------------------------
@@ -483,7 +502,7 @@ async def test_already_anonymized_user_skips_invitation_lookup_cleanly(repo):
     assert invitation_step.rows_affected == 0
     assert "anonymize_invitations_for_email" not in repo["calls"]
     # The step list still covers every category.
-    assert len(result.steps) == 9
+    assert len(result.steps) == 10
 
 
 # --- partial failure -------------------------------------------------------
@@ -545,6 +564,7 @@ async def test_all_steps_failing_reports_failed_not_partial(repo, monkeypatch):
     # The memory step lives in a different repository module -- it has to
     # fail too for "every step failed" to actually hold.
     monkeypatch.setattr(privacy_service.memory_repository, "hard_delete_user_scoped", boom)
+    monkeypatch.setattr(privacy_service.action_items_service, "unassign_departed_owner", boom)
 
     async def boom_revoke(*args, **kwargs):
         raise RuntimeError("revocation failed")
@@ -554,7 +574,7 @@ async def test_all_steps_failing_reports_failed_not_partial(repo, monkeypatch):
     actor = _admin(uuid.uuid4())
     result = await privacy_service.execute_user_data_deletion(None, actor, uuid.uuid4())
     assert result.status == "failed"
-    assert len(result.failed_steps) == 9
+    assert len(result.failed_steps) == 10
 
 
 @pytest.mark.asyncio
@@ -760,7 +780,7 @@ async def test_multi_org_plan_marks_user_record_retain(repo):
     plan = await privacy_service.plan_user_data_deletion(None, actor, uuid.uuid4())
     step = next(s for s in plan.steps if s.category == "user_record")
     assert step.action == "retain"
-    assert plan.total_rows_affected == 58  # 59 minus the retained users row
+    assert plan.total_rows_affected == 60  # 61 minus the retained users row
 
 
 @pytest.mark.asyncio

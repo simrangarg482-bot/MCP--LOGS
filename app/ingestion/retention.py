@@ -20,11 +20,11 @@ THE THREE JOBS
    (nothing in the schema holds the document's content except its chunks, which job 1 already removed). A
    tombstone is reversible: an A -> B -> A revert revives the row and replaces its metadata.
 
-3. **Connector deletion** (`cleanup_connector_documents`): after a connector is disconnected, soft-deletes the
-   documents it produced and removes their chunks in batches. Documents do not record their connector (the
-   ingestion write path is intentionally untouched), so a document is attributed to a connector ONLY when the
-   organization has exactly one connector of that `source`; with two or more of the same kind the cleanup does
-   nothing and logs `connector_cleanup_skipped_ambiguous`. Never touches another connector's or another
+3. **Connector deletion** (`cleanup_connector_documents`): after a connector is disconnected (which already
+   quarantines its documents), soft-deletes the documents it owns and removes their chunks in batches. Legacy
+   rows without an owner are attributed to a connector ONLY when the organization has exactly one connector of
+   that `source`; with two or more of the same kind they are left and `connector_cleanup_skipped_ambiguous` is
+   logged. Never touches another connector's or another
    organization's documents. Idempotent and retryable: the daily job re-runs it for every disconnected connector.
 
 All work is one short transaction per batch, with the organization's tenant context set (RLS confines every
@@ -236,14 +236,11 @@ async def _attribution_clause(
     session: AsyncSession, organization_id: uuid.UUID, connector_config_id: uuid.UUID
 ) -> tuple[str, dict] | None:
     """SQL fragment selecting exactly the documents that belong to this connector, or None when nothing may be
-    deleted for it: the connector is unknown, not disconnected, or its documents cannot be told apart from
-    another connector's.
+    deleted for it: the connector is unknown or not disconnected.
 
-    Documents do not record which connector produced them (ingestion's write path is deliberately unchanged), so
-    the only attribution that is NOT a guess is: the organization has exactly ONE connector of that `source`
-    (any status). Then every document of that source in the organization is that connector's. With two or more
-    connectors of the same source the documents are indistinguishable and the cleanup does nothing (logged),
-    rather than risk deleting another connector's data."""
+    Documents record their owning connector. Legacy rows do not; for those the only attribution that is NOT a
+    guess is that the organization has exactly ONE connector of that `source` (any status). With two or more,
+    legacy rows are left alone (logged) rather than risk deleting another connector's data."""
     row = (
         await session.execute(
             text("SELECT source, status FROM connector_configs WHERE id = :c AND organization_id = :o"),
@@ -267,8 +264,21 @@ async def _attribution_clause(
             connector_config_id=str(connector_config_id),
             connectors_with_same_source=same_source,
         )
-        return None
-    return "(d.source = :src)", {"src": row.source}
+        owns_any = (
+            await session.execute(
+                text(
+                    "SELECT 1 FROM documents WHERE organization_id = :o AND connector_config_id = :c LIMIT 1"
+                ),
+                {"o": organization_id, "c": connector_config_id},
+            )
+        ).first()
+        if owns_any is None:
+            return None
+        return "(d.connector_config_id = :cc)", {"cc": connector_config_id}
+    return (
+        "(d.connector_config_id = :cc OR (d.connector_config_id IS NULL AND d.source = :src))",
+        {"cc": connector_config_id, "src": row.source},
+    )
 
 
 async def cleanup_connector_documents(

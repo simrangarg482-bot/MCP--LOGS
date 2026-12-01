@@ -16,8 +16,20 @@ def _script() -> ScriptDirectory:
     return ScriptDirectory.from_config(cfg)
 
 
-def test_there_is_exactly_one_head_and_it_is_the_answer_feedback_migration() -> None:
-    assert _script().get_heads() == ["d3b7f1a9c5e2"]
+def test_there_is_exactly_one_head_and_it_is_the_document_access_migration() -> None:
+    assert _script().get_heads() == ["d1f4a7c9e2b5"]
+
+
+def test_the_document_access_migration_sits_directly_on_the_knowledge_read_migration() -> None:
+    assert _script().get_revision("d1f4a7c9e2b5").down_revision == "c8e2f4a6b1d3"
+
+
+def test_the_knowledge_read_migration_sits_directly_on_the_action_item_ledger_migration() -> None:
+    assert _script().get_revision("c8e2f4a6b1d3").down_revision == "a9d3c6e1f4b7"
+
+
+def test_the_action_item_ledger_migration_sits_directly_on_the_answer_feedback_migration() -> None:
+    assert _script().get_revision("a9d3c6e1f4b7").down_revision == "d3b7f1a9c5e2"
 
 
 def test_the_answer_feedback_migration_sits_directly_on_the_retention_migration() -> None:

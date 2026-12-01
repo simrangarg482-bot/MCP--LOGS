@@ -15,6 +15,7 @@ import pytest
 
 from app.core.incidents.schemas import Incident
 from app.ingestion.connectors import incidents as incidents_module
+from app.ingestion.connectors.cursors import decode_cursor, encode_cursor
 from app.ingestion.connectors.incidents import IncidentsConnector, _IncidentsClient
 from app.ingestion.schemas import ResolvedConnectorConfig
 from app.shared.schemas import Identity
@@ -98,10 +99,10 @@ async def test_fetch_batch_pairs_incident_with_root_cause(monkeypatch) -> None:
     organization_id = uuid.uuid4()
     incident = _incident(organization_id)
 
-    async def fake_list(session, org_id, *, since, offset, limit):
+    async def fake_list(session, org_id, *, since, after, limit):
         assert org_id == organization_id
-        assert offset == 0
-        return [(incident, "A null pointer in the checkout handler.")]
+        assert after is None
+        return [(incident, "A null pointer in the checkout handler.", incident.updated_at)]
 
     monkeypatch.setattr(
         incidents_module.incidents_reads, "list_incidents_for_ingestion", fake_list
@@ -131,8 +132,8 @@ async def test_fetch_batch_handles_incident_with_no_resolution(monkeypatch) -> N
     organization_id = uuid.uuid4()
     incident = _incident(organization_id, status="open")
 
-    async def fake_list(session, org_id, *, since, offset, limit):
-        return [(incident, None)]
+    async def fake_list(session, org_id, *, since, after, limit):
+        return [(incident, None, incident.updated_at)]
 
     monkeypatch.setattr(
         incidents_module.incidents_reads, "list_incidents_for_ingestion", fake_list
@@ -150,12 +151,14 @@ async def test_fetch_batch_handles_incident_with_no_resolution(monkeypatch) -> N
 
 
 @pytest.mark.asyncio
-async def test_fetch_batch_full_page_advances_offset(monkeypatch) -> None:
+async def test_fetch_batch_full_page_advances_the_cursor(monkeypatch) -> None:
     _patch_session_scope(monkeypatch)
     organization_id = uuid.uuid4()
-    pairs = [(_incident(organization_id), None) for _ in range(50)]  # exactly _PAGE_SIZE
+    pairs = [  # exactly _PAGE_SIZE
+        (item, None, item.updated_at) for item in (_incident(organization_id) for _ in range(50))
+    ]
 
-    async def fake_list(session, org_id, *, since, offset, limit):
+    async def fake_list(session, org_id, *, since, after, limit):
         return pairs
 
     monkeypatch.setattr(
@@ -171,8 +174,8 @@ async def test_fetch_batch_full_page_advances_offset(monkeypatch) -> None:
     result = await connector.fetch_batch(client, since=None, cursor=None)
 
     assert result.has_more is True
-    next_state = json.loads(result.next_cursor)
-    assert next_state == {"offset": 50}
+    last, _root_cause, modified = pairs[-1]
+    assert decode_cursor(result.next_cursor) == (modified, last.id)
 
 
 @pytest.mark.asyncio
@@ -181,8 +184,8 @@ async def test_fetch_batch_resumes_from_cursor(monkeypatch) -> None:
     organization_id = uuid.uuid4()
     captured: dict[str, object] = {}
 
-    async def fake_list(session, org_id, *, since, offset, limit):
-        captured["offset"] = offset
+    async def fake_list(session, org_id, *, since, after, limit):
+        captured["after"] = after
         return []
 
     monkeypatch.setattr(
@@ -194,11 +197,12 @@ async def test_fetch_batch_resumes_from_cursor(monkeypatch) -> None:
         organization_id=organization_id,
         actor=Identity.for_agent("ingestion_worker", organization_id),
     )
-    cursor = json.dumps({"offset": 100})
+    position = (datetime(2026, 7, 1, tzinfo=timezone.utc), uuid.uuid4())
+    cursor = encode_cursor(*position)
 
     result = await connector.fetch_batch(client, since=None, cursor=cursor)
 
-    assert captured["offset"] == 100
+    assert captured["after"] == position
     assert result.items == []
     assert result.has_more is False
     assert result.next_cursor is None
@@ -261,9 +265,13 @@ async def test_close_is_a_no_op() -> None:
     assert await connector.close(client) is None
 
 
-def test_decode_cursor_defaults_to_zero() -> None:
-    assert IncidentsConnector._decode_cursor(None) == 0
+def test_decode_cursor_starts_from_the_beginning_without_a_keyset_position() -> None:
+    assert decode_cursor(None) is None
+    # a cursor written by the earlier offset-based version is replayed, not trusted
+    assert decode_cursor(json.dumps({"offset": 42})) is None
+    assert decode_cursor("not json") is None
 
 
-def test_decode_cursor_parses_envelope() -> None:
-    assert IncidentsConnector._decode_cursor(json.dumps({"offset": 42})) == 42
+def test_decode_cursor_round_trips_a_keyset_position() -> None:
+    position = (datetime(2026, 7, 1, 12, 30, 0, 123456, tzinfo=timezone.utc), uuid.uuid4())
+    assert decode_cursor(encode_cursor(*position)) == position

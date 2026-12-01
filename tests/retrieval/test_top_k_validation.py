@@ -30,7 +30,7 @@ _GOOD = [MIN_TOP_K, 2, DEFAULT_TOP_K, 24, MAX_TOP_K]
 
 
 def _filters() -> SearchFilters:
-    return SearchFilters(organization_id=uuid.uuid4(), permission_codes=frozenset())
+    return SearchFilters(grants=(), enforcement="off", organization_id=uuid.uuid4(), permission_codes=frozenset())
 
 
 def test_bounds_are_sane():

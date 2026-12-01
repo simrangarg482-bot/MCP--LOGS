@@ -2,11 +2,13 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    ForeignKeyConstraint,
     Boolean,
     DateTime,
     ForeignKey,
     Index,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
@@ -203,6 +205,13 @@ class Incident(Base):
 
     __tablename__ = "incidents"
     __table_args__ = (
+        # A row can only name a project of its own organization.
+        ForeignKeyConstraint(
+            ["project_id", "organization_id"], ["projects.id", "projects.organization_id"],
+            name="fk_incidents_project_same_org",
+        ),
+        # Target of `action_items`' composite foreign key (Prevention Ledger).
+        UniqueConstraint("id", "organization_id", "project_id", name="uq_incidents_id_org_project"),
         Index("ix_incidents_org_status", "organization_id", "status"),
         Index("ix_incidents_org_severity", "organization_id", "severity"),
         Index(
@@ -298,6 +307,8 @@ class Postmortem(Base):
 
     __tablename__ = "postmortems"
     __table_args__ = (
+        # Target of `action_items`' composite foreign key (Prevention Ledger).
+        UniqueConstraint("id", "organization_id", "incident_id", name="uq_postmortems_id_org_incident"),
         Index("ix_postmortems_incident_id", "incident_id"),
         Index("ix_postmortems_org_status", "organization_id", "status"),
     )

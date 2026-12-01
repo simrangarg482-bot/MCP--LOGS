@@ -37,7 +37,6 @@ still indexed, not skipped). `credential_ref` is unused, same as
 
 from __future__ import annotations
 
-import json
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -45,6 +44,7 @@ from typing import Any
 
 from app.core.incidents import reads as incidents_reads
 from app.database.session import session_scope, set_tenant_context
+from app.ingestion.connectors.cursors import decode_cursor, encode_cursor
 from app.ingestion.schemas import FetchResult, RawDocument, ResolvedConnectorConfig
 from app.shared.config.logging import get_logger
 from app.shared.schemas import Identity
@@ -104,11 +104,11 @@ class IncidentsConnector:
         paired with its approved/published postmortem's `root_cause` (or
         `None`), oldest-last-modified-first.
 
-        `cursor` is this connector's own opaque JSON envelope
-        `{"offset": int}` -- see `RunbooksConnector.fetch_batch`'s identical
-        reasoning for why this opens its own short-lived session.
+        `cursor` is a keyset position (`connectors.cursors`) -- see
+        `RunbooksConnector.fetch_batch`'s identical reasoning for why this opens
+        its own short-lived session.
         """
-        offset = self._decode_cursor(cursor)
+        after = decode_cursor(cursor)
 
         async with session_scope() as session:
             # RLS on `incidents`/`postmortems` checks the per-session
@@ -123,23 +123,19 @@ class IncidentsConnector:
                 session,
                 client.organization_id,
                 since=since,
-                offset=offset,
+                after=after,
                 limit=_PAGE_SIZE,
             )
 
         items = [
             {**incident.model_dump(mode="json"), "root_cause": root_cause}
-            for incident, root_cause in pairs
+            for incident, root_cause, _modified in pairs
         ]
 
         has_more = len(items) == _PAGE_SIZE
-        next_state = {"offset": offset + len(items)}
+        next_cursor = encode_cursor(pairs[-1][2], pairs[-1][0].id) if has_more else None
 
-        return FetchResult(
-            items=items,
-            next_cursor=json.dumps(next_state) if has_more else None,
-            has_more=has_more,
-        )
+        return FetchResult(items=items, next_cursor=next_cursor, has_more=has_more)
 
     def normalize(self, raw_item: Any) -> RawDocument:
         """Convert one raw incident dict (an `Incident.model_dump(mode=
@@ -186,19 +182,9 @@ class IncidentsConnector:
             title=title,
             source_url=f"/incidents/{incident_id}",
             metadata=metadata,
+            project_id=raw_item.get("project_id"),
         )
 
     async def close(self, client: _IncidentsClient) -> None:
         """No-op -- `authenticate` opened no external connection to close."""
         return None
-
-    @staticmethod
-    def _decode_cursor(cursor: str | None) -> int:
-        """Parse this connector's opaque cursor envelope back into
-        `offset`, defaulting to 0 when `cursor` is None -- same convention
-        as `RunbooksConnector._decode_cursor`.
-        """
-        if cursor is None:
-            return 0
-        state = json.loads(cursor)
-        return int(state["offset"])

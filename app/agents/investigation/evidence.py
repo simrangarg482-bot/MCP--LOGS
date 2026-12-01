@@ -102,6 +102,7 @@ from typing import Literal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.access import search_filters
 from app.agents.investigation.live.base import LiveEvidenceSource, LiveSourceAuthError
 from app.agents.investigation.live.github_live import GitHubLiveSource
 from app.agents.investigation.live.monitoring_live import MonitoringLiveSource
@@ -114,6 +115,7 @@ from app.retrieval import service as retrieval_service
 from app.retrieval.schemas import ScoredChunk, SearchFilters
 from app.shared.config.logging import get_logger
 from app.shared.config.settings import get_settings
+from app.shared.document_access import KNOWLEDGE_READ
 from app.shared.schemas import EvidenceItem, Identity, LiveEvidenceStatus, LiveSourceOutcome
 
 logger = get_logger(__name__)
@@ -199,9 +201,25 @@ async def gather_evidence_with_status(
     (`incident:read` on its project, re-checked in `_gather_live_evidence`).
     A question with no incident (`POST /ask` without `incident_id`) never
     triggers them.
+
+    Incident-derived evidence is limited to incidents the actor may read. With
+    an `incident_id` it is limited further, to that incident's own project,
+    because the result is stored on its timeline; if the incident cannot be
+    loaded as the actor, no incident-derived evidence is used at all.
     """
     evidence: list[EvidenceItem] = []
-    filters = SearchFilters(organization_id=actor.organization_id, permission_codes=actor.permissions)
+    only_project_id: uuid.UUID | None = None
+    include_incidents = True
+    if incident_id is not None:
+        only_project_id = await _incident_project(session, actor, incident_id)
+        include_incidents = only_project_id is not None
+    filters = await search_filters(
+        session,
+        actor,
+        permission_codes=actor.permissions,
+        only_project_id=only_project_id,
+        include_incident_content=include_incidents,
+    )
 
     evidence.extend(await _gather_code_evidence(session, query, filters, retry_count))
 
@@ -214,8 +232,12 @@ async def gather_evidence_with_status(
     if len(evidence) < _EVIDENCE_CAP:
         evidence.extend(_gather_jira_evidence())
 
-    if len(evidence) < _EVIDENCE_CAP:
-        evidence.extend(await _gather_postmortem_evidence(session, actor, retry_count, evidence))
+    if len(evidence) < _EVIDENCE_CAP and include_incidents:
+        evidence.extend(
+            await _gather_postmortem_evidence(
+                session, actor, retry_count, evidence, project_id=only_project_id
+            )
+        )
 
     if len(evidence) < _EVIDENCE_CAP:
         evidence.extend(_gather_monitoring_evidence())
@@ -234,6 +256,25 @@ async def gather_evidence_with_status(
         evidence.extend(live_items)
 
     return evidence[:_EVIDENCE_CAP], live_status
+
+
+async def _incident_project(
+    session: AsyncSession, actor: Identity, incident_id: uuid.UUID
+) -> uuid.UUID | None:
+    """The project of `incident_id` if `actor` may read it, else None. Never
+    raises: callers fail closed on None, and `_gather_live_evidence` reports the
+    reason separately.
+    """
+    try:
+        incident = await incidents_service.get_incident(
+            session, actor, actor.organization_id, incident_id
+        )
+    except (PermissionDeniedError, NotFoundError):
+        return None
+    except Exception as exc:
+        logger.warning("investigation_incident_lookup_failed", error_type=type(exc).__name__)
+        return None
+    return incident.project_id
 
 
 def _not_attempted(reason: str) -> LiveEvidenceStatus:
@@ -425,6 +466,17 @@ async def _gather_live_evidence(
             )
             continue
 
+        if connector.filed_under_project_id is not None:
+            # What reading this content would require once indexed.
+            result = [
+                item.model_copy(
+                    update={
+                        "project_id": connector.filed_under_project_id,
+                        "permission_code": KNOWLEDGE_READ,
+                    }
+                )
+                for item in result
+            ]
         evidence.extend(result)
         outcomes.append(
             LiveSourceOutcome(
@@ -554,6 +606,8 @@ async def _gather_postmortem_evidence(
     actor: Identity,
     retry_count: dict[str, int],
     existing_evidence: list[EvidenceItem],
+    *,
+    project_id: uuid.UUID | None = None,
 ) -> list[EvidenceItem]:
     """Same direct, unranked recent-postmortems listing as before P4, minus
     whichever postmortems are already represented in `existing_evidence` as
@@ -577,7 +631,11 @@ async def _gather_postmortem_evidence(
         postmortems = await call_with_retry(
             "investigation_agent.evidence.postmortems",
             lambda: incidents_service.list_recent_postmortems(
-                session, actor, actor.organization_id, limit=_PER_SOURCE_TOP_K
+                session,
+                actor,
+                actor.organization_id,
+                limit=_PER_SOURCE_TOP_K,
+                project_id=project_id,
             ),
             retry_count=retry_count,
         )
@@ -719,6 +777,7 @@ def _chunk_to_evidence(
         retrieved_at=datetime.now(UTC),
         source_timestamp=_parse_source_timestamp(chunk.metadata.get("timestamp")),
         metadata=chunk.metadata,
+        document_id=chunk.document_id,
     )
 
 

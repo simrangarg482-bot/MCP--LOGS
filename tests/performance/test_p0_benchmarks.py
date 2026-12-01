@@ -127,7 +127,7 @@ async def test_p0_pgvector_search_benchmark() -> None:
             await store.search_all(
                 session,
                 query,
-                SearchFilters(organization_id=organization.id, permission_codes=frozenset()),
+                SearchFilters(grants=(), enforcement="off", organization_id=organization.id, permission_codes=frozenset()),
                 top_k=10,
             )
         elapsed = time.perf_counter() - start
@@ -197,7 +197,7 @@ async def test_p0_rag_latency_benchmark() -> None:
             llm=get_llm(),
             retry_count={},
         )
-        filters = SearchFilters(organization_id=organization.id, permission_codes=frozenset())
+        filters = SearchFilters(grants=(), enforcement="off", organization_id=organization.id, permission_codes=frozenset())
         candidates = await retrieval_service.search(session, rewritten, filters, 12)
         reranked = await rerank(rewritten, candidates, top_k=5)
         assembled = assemble_context(reranked)

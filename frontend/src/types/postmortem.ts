@@ -8,12 +8,20 @@ import type { UUID } from "./common";
 // here anyway since it IS part of the real enum, but no UI action should
 // claim to produce it.
 export type PostmortemStatus = "draft" | "in_review" | "approved" | "published";
-export type ActionItemStatus = "open" | "in_progress" | "done";
+// "done" is displayed as "Completed"; "cancelled" is set only on approved items.
+export type ActionItemStatus = "open" | "in_progress" | "done" | "cancelled";
 
 export interface ActionItem {
   description: string;
   owner: string | null;
   status: ActionItemStatus;
+  // Present once the item has a ledger row. Round-tripped unchanged when a
+  // draft is saved, so ids and assignments survive editing.
+  id?: UUID | null;
+  dueDate?: string | null;
+  ownerUserId?: UUID | null;
+  externalTicketUrl?: string | null;
+  version?: number | null;
 }
 
 // Matches `app.core.incidents.schemas.Postmortem` field-for-field.

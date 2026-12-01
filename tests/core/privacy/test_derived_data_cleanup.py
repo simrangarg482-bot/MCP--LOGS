@@ -84,7 +84,7 @@ class _EmptyResult:
 
 @pytest.fixture()
 def filters() -> SearchFilters:
-    return SearchFilters(organization_id=uuid.uuid4(), permission_codes=frozenset())
+    return SearchFilters(grants=(), enforcement="off", organization_id=uuid.uuid4(), permission_codes=frozenset())
 
 
 # --- query-time exclusion of soft-deleted documents -----------------------
@@ -236,6 +236,7 @@ async def test_rejecting_a_document_purges_chunks_from_every_collection(monkeypa
             self.project_id = project_id
             self.title = "A runbook"
             self.status = "proposed"
+            self.acl_permission_code = None
             self.version = 1
             self.source = "manual"
             self.source_url = None

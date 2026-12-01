@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import { Sparkles, Link2 } from "lucide-react";
 import { PageHeader } from "@/components/layout/PageHeader";
@@ -36,7 +36,12 @@ export function IncidentDetailPage() {
   // Mirrors the real gate `core.incidents.service.add_timeline_note`
   // enforces -- UX only, the backend re-checks regardless.
   const canWrite = Boolean(user?.permissions.includes("incident:write"));
-  const [activeTab, setActiveTab] = useState("timeline");
+  // `?tab=postmortem` (used by action-item reminder emails) opens that tab directly.
+  const [searchParams] = useSearchParams();
+  const requestedTab = searchParams.get("tab");
+  const [activeTab, setActiveTab] = useState(
+    TABS.some((tab) => tab.key === requestedTab) ? requestedTab! : "timeline",
+  );
   const [note, setNote] = useState("");
   const queryClient = useQueryClient();
 

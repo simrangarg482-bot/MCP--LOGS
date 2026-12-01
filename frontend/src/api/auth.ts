@@ -27,6 +27,7 @@ interface UserProfileResponse {
   isActive: boolean;
   roles: string[];
   permissions: string[];
+  projectPermissions?: AuthUser["projectPermissions"];
 }
 
 const MOCK_USER: AuthUser = {
@@ -36,7 +37,7 @@ const MOCK_USER: AuthUser = {
   organizationId: "org-1",
   role: "owner",
   roles: ["admin"],
-  permissions: ["tenancy:manage", "knowledge:review", "observability:read", "incident:write", "postmortem:write", "postmortem:approve", "audit:read"],
+  permissions: ["tenancy:manage", "knowledge:read", "knowledge:review", "observability:read", "incident:write", "postmortem:write", "postmortem:approve", "audit:read"],
 };
 
 const MOCK_TOKENS: SessionTokens = {
@@ -286,6 +287,7 @@ export async function getCurrentUser(organizationId: string): Promise<AuthUser> 
     role: (profile.roles[0] as AuthUser["role"]) ?? "member",
     roles: profile.roles,
     permissions: profile.permissions,
+    projectPermissions: profile.projectPermissions ?? [],
   };
 }
 

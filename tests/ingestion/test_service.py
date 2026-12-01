@@ -346,6 +346,7 @@ class _FakeDocumentRow:
         self.id = uuid.uuid4()
         self.organization_id = organization_id
         self.source = source
+        self.connector_config_id = None
 
 
 @pytest.mark.asyncio

@@ -18,6 +18,8 @@ import pytest
 from app.core.incidents import reads
 from app.core.incidents.schemas import Incident, Postmortem
 
+AFTER = (datetime(2026, 7, 2, tzinfo=timezone.utc), uuid.uuid4())
+
 
 def _postmortem_row(organization_id: uuid.UUID) -> Postmortem:
     now = datetime.now(timezone.utc)
@@ -41,11 +43,11 @@ async def test_list_postmortems_for_ingestion_passes_through_and_maps(monkeypatc
     row = _postmortem_row(organization_id)
     captured: dict[str, object] = {}
 
-    async def fake_repo(session, org_id, *, statuses, since, offset, limit):
+    async def fake_repo(session, org_id, *, statuses, since, after, limit):
         captured["organization_id"] = org_id
         captured["statuses"] = statuses
         captured["since"] = since
-        captured["offset"] = offset
+        captured["after"] = after
         captured["limit"] = limit
         return [row]
 
@@ -53,14 +55,14 @@ async def test_list_postmortems_for_ingestion_passes_through_and_maps(monkeypatc
 
     since = datetime(2026, 7, 1, tzinfo=timezone.utc)
     result = await reads.list_postmortems_for_ingestion(
-        None, organization_id, since=since, offset=10, limit=25
+        None, organization_id, since=since, after=AFTER, limit=25
     )
 
     assert len(result) == 1
     assert captured["organization_id"] == organization_id
     assert captured["statuses"] == ("approved", "published")
     assert captured["since"] == since
-    assert captured["offset"] == 10
+    assert captured["after"] == AFTER
     assert captured["limit"] == 25
 
 
@@ -92,6 +94,7 @@ class _IncidentRow:
     def __init__(self, incident: Incident, root_cause: str | None) -> None:
         self.Incident = incident
         self.root_cause = root_cause
+        self.last_modified = incident.updated_at
 
 
 @pytest.mark.asyncio
@@ -105,10 +108,10 @@ async def test_list_incidents_for_ingestion_passes_through_and_maps(monkeypatch)
     incident = _incident_row(organization_id)
     captured: dict[str, object] = {}
 
-    async def fake_repo(session, org_id, *, since, offset, limit):
+    async def fake_repo(session, org_id, *, since, after, limit):
         captured["organization_id"] = org_id
         captured["since"] = since
-        captured["offset"] = offset
+        captured["after"] = after
         captured["limit"] = limit
         return [_IncidentRow(incident, "A null pointer in the checkout handler.")]
 
@@ -116,16 +119,17 @@ async def test_list_incidents_for_ingestion_passes_through_and_maps(monkeypatch)
 
     since = datetime(2026, 7, 1, tzinfo=timezone.utc)
     result = await reads.list_incidents_for_ingestion(
-        None, organization_id, since=since, offset=10, limit=25
+        None, organization_id, since=since, after=AFTER, limit=25
     )
 
     assert len(result) == 1
-    returned_incident, root_cause = result[0]
+    returned_incident, root_cause, modified = result[0]
+    assert modified == incident.updated_at
     assert returned_incident.id == incident.id
     assert root_cause == "A null pointer in the checkout handler."
     assert captured["organization_id"] == organization_id
     assert captured["since"] == since
-    assert captured["offset"] == 10
+    assert captured["after"] == AFTER
     assert captured["limit"] == 25
 
 
@@ -138,13 +142,13 @@ async def test_list_incidents_for_ingestion_handles_no_resolution(monkeypatch) -
     organization_id = uuid.uuid4()
     incident = _incident_row(organization_id)
 
-    async def fake_repo(session, org_id, *, since, offset, limit):
+    async def fake_repo(session, org_id, *, since, after, limit):
         return [_IncidentRow(incident, None)]
 
     monkeypatch.setattr(reads.repository, "list_incidents_for_ingestion", fake_repo)
 
     result = await reads.list_incidents_for_ingestion(
-        None, organization_id, since=None, offset=0, limit=50
+        None, organization_id, since=None, after=None, limit=50
     )
 
     assert len(result) == 1

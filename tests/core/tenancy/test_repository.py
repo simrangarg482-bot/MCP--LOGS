@@ -32,7 +32,7 @@ class _FakeSession:
     def __init__(self, row) -> None:
         self._row = row
 
-    async def get(self, model, connector_config_id):
+    async def get(self, model, connector_config_id, **kwargs):
         return self._row
 
     async def flush(self) -> None:

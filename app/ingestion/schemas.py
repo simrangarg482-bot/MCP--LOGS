@@ -78,6 +78,10 @@ class RawDocument(BaseModel):
     # becomes `document_metadata` rows once persisted; EAV-shaped for the
     # same reason that table is (DATABASE_DESIGN.md).
     metadata: dict[str, str] = Field(default_factory=dict)
+    # The EKIP project this record already belongs to. Set only by the internal
+    # connectors (`incidents`, `runbooks`), whose source rows carry one;
+    # ingestion ignores it from any other source.
+    project_id: uuid.UUID | None = None
 
 
 class FetchResult(BaseModel):
@@ -136,6 +140,7 @@ class IngestionJob(BaseModel):
     pages_fetched: int = 0
     items_discovered: int = 0
     items_skipped: int = 0
+    items_conflicted: int = 0
     chunks_embedded: int = 0
     retry_count: int = 0
     last_error_type: str | None = None

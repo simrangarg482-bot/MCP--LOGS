@@ -99,7 +99,7 @@ def store(monkeypatch):
         return row
 
     async def fake_recall(
-        session, *, organization_id, actor_user_id, allowed_project_ids, query_embedding, limit
+        session, *, organization_id, actor_user_id, allowed_project_ids, source_readable, query_embedding, limit
     ):
         """Mirrors the real SQL's semantics: filter first, then rank."""
         visible = [
@@ -118,7 +118,7 @@ def store(monkeypatch):
         return scored[:limit]
 
     async def fake_get_visible(
-        session, memory_id, *, organization_id, actor_user_id, allowed_project_ids
+        session, memory_id, *, organization_id, actor_user_id, allowed_project_ids, source_readable
     ):
         for r in state["rows"]:
             if (
@@ -168,7 +168,7 @@ def store(monkeypatch):
         return None
 
     async def fake_list_visible(
-        session, *, organization_id, actor_user_id, allowed_project_ids, limit, offset
+        session, *, organization_id, actor_user_id, allowed_project_ids, source_readable, limit, offset
     ):
         visible = [
             r
@@ -248,9 +248,21 @@ async def test_create_project_memory_requires_access_to_that_project(store):
 
 
 @pytest.mark.asyncio
-async def test_create_project_memory_succeeds_with_membership(store):
+async def test_membership_without_knowledge_read_is_not_enough(store):
     project_id = uuid.uuid4()
     actor = _user(uuid.uuid4(), projects={project_id: frozenset({"incident:write"})})
+    with pytest.raises(PermissionDeniedError, match="project"):
+        await memory_service.create_memory(
+            None,
+            actor,
+            MemoryCreate(scope="project", memory_type="fact", content="x", project_id=project_id),
+        )
+
+
+@pytest.mark.asyncio
+async def test_create_project_memory_succeeds_with_membership(store):
+    project_id = uuid.uuid4()
+    actor = _user(uuid.uuid4(), projects={project_id: frozenset({"knowledge:read"})})
     memory = await memory_service.create_memory(
         None,
         actor,

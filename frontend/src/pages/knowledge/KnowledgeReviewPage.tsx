@@ -11,6 +11,7 @@ import { EmptyState } from "@/components/ui/EmptyState";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { useToast } from "@/context/ToastContext";
 import { useAuth } from "@/context/AuthContext";
+import { hasPermissionAnywhere } from "@/utils/roles";
 import { listProposedDocuments, publishDocument, rejectDocument } from "@/api/knowledge";
 import type { KnowledgeDocument } from "@/types/knowledge";
 import type { ApiError } from "@/types/common";
@@ -18,7 +19,7 @@ import { formatDateTime } from "@/utils/date";
 import { titleCase } from "@/utils/format";
 
 /**
- * `GET /knowledge/proposed` (`knowledge:review`, org-level) for the list;
+ * `GET /knowledge/proposed` (`knowledge:review`, per project) for the list;
  * `POST /knowledge/{id}/publish` / `POST /knowledge/{id}/reject`
  * (`knowledge:review`, project-scoped) for the actions -- see
  * `app.core.knowledge.service`'s own docstrings for the exact permission
@@ -39,7 +40,7 @@ export function KnowledgeReviewPage() {
   // UX only -- the backend re-checks `knowledge:review` on every mutation
   // regardless of what this renders (see `publish_document`/
   // `reject_document`'s own `require_project_permission` calls).
-  const canReview = Boolean(user?.permissions.includes("knowledge:review"));
+  const canReview = hasPermissionAnywhere(user, "knowledge:review");
 
   const documentsQuery = useQuery({
     queryKey: ["knowledge", "proposed", page],

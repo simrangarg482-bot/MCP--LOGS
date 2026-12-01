@@ -53,7 +53,7 @@ import hashlib
 import json
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -89,6 +89,7 @@ from app.shared.backoff import full_jitter_backoff_seconds
 from app.shared.config.logging import get_logger
 from app.shared.config.settings import get_settings
 from app.shared.distributed_rate_limiter import AsyncRateLimiter
+from app.shared.document_access import INTERNAL_SOURCES, QUARANTINED, required_permission
 from app.shared.rate_limiter import TokenBucketRateLimiter
 from app.shared.schemas import Identity
 from app.shared.security import decrypt_secret, get_kms
@@ -134,6 +135,16 @@ _CHECKPOINT_VERSION = 1
 class _ItemProcessingResult:
     documents_processed: int
     chunks_embedded: int
+    items_conflicted: int = 0
+    #: Locks were taken without a document change: commit to release them.
+    release_locks: bool = False
+
+
+#: How far before a run's start the next incremental sync looks again. Covers
+#: records committed by transactions that began before the run did, and clock
+#: skew. Re-reading an item is a no-op.
+_SYNC_OVERLAP = timedelta(minutes=5)
+_RUN_STARTED_KEY = "run_started_at"
 
 
 class IngestionSafetyLimitError(RuntimeError):
@@ -223,8 +234,10 @@ def _build_ingestion_checkpoint(
     cursor: str,
     resume_token: str | None,
     now: datetime,
+    run_started_at: datetime | None = None,
 ) -> dict[str, Any]:
     return {
+        _RUN_STARTED_KEY: run_started_at.isoformat() if run_started_at is not None else None,
         "version": _CHECKPOINT_VERSION,
         "source": source,
         "force_full_sync": force_full_sync,
@@ -234,6 +247,16 @@ def _build_ingestion_checkpoint(
         "config_fingerprint": _connector_config_fingerprint(source, config),
         "updated_at": now.isoformat(),
     }
+
+
+def _checkpoint_run_started(config: dict[str, Any]) -> datetime | None:
+    """When the traversal being resumed originally began, if recorded."""
+    raw = config.get(_CHECKPOINT_CONFIG_KEY)
+    try:
+        started = datetime.fromisoformat(raw[_RUN_STARTED_KEY])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return started if started.tzinfo is not None else None
 
 
 def _validate_fetch_result(
@@ -364,9 +387,15 @@ async def reindex(session: AsyncSession, document_id: uuid.UUID) -> IngestionJob
             detail={"document_id": str(document_id)},
         )
 
-    connector_config = await repository.get_connector_config_for_source(
-        session, document.organization_id, document.source
-    )
+    connector_config = None
+    if document.connector_config_id is not None:
+        owner = await repository.get_connector_config(session, document.connector_config_id)
+        if owner is not None and owner.status != "disconnected":
+            connector_config = owner
+    if connector_config is None:
+        connector_config = await repository.get_connector_config_for_source(
+            session, document.organization_id, document.source
+        )
     if connector_config is None:
         raise ConflictError(
             "No connector configuration is registered for this document's source; cannot reindex.",
@@ -634,7 +663,12 @@ async def _execute_ingestion_job(
     pages_fetched = 0
     items_discovered = 0
     items_skipped = 0
+    items_conflicted = 0
     chunks_embedded = 0
+    # The next sync's starting point: when THIS traversal began (the original
+    # beginning, when resumed), never when it finished -- a record changed while
+    # the sync runs must be picked up next time.
+    run_started_at: datetime | None = datetime.now(UTC)
     stage = "authenticate"
     suspended_during_run = False
     client = None
@@ -654,6 +688,7 @@ async def _execute_ingestion_job(
     )
     if checkpoint is not None:
         since, cursor, checkpoint_resume_token = checkpoint
+        run_started_at = _checkpoint_run_started(connector_config)
         if checkpoint_resume_token is not None:
             resume_token_in = checkpoint_resume_token
             latest_resume_token = checkpoint_resume_token
@@ -746,6 +781,7 @@ async def _execute_ingestion_job(
                     )
                 documents_processed += item_result.documents_processed
                 chunks_embedded += item_result.chunks_embedded
+                items_conflicted += item_result.items_conflicted
                 if item_result.documents_processed == 0:
                     items_skipped += 1
 
@@ -768,6 +804,7 @@ async def _execute_ingestion_job(
                 cursor=fetch_result.next_cursor,
                 resume_token=latest_resume_token,
                 now=datetime.now(UTC),
+                run_started_at=run_started_at,
             )
             await repository.update_ingestion_job(
                 session,
@@ -776,6 +813,7 @@ async def _execute_ingestion_job(
                 pages_fetched=pages_fetched,
                 items_discovered=items_discovered,
                 items_skipped=items_skipped,
+                items_conflicted=items_conflicted,
                 chunks_embedded=chunks_embedded,
             )
             await tenancy_service.checkpoint_connector_sync(
@@ -804,6 +842,7 @@ async def _execute_ingestion_job(
                 pages_fetched=pages_fetched,
                 items_discovered=items_discovered,
                 items_skipped=items_skipped,
+                items_conflicted=items_conflicted,
                 chunks_embedded=chunks_embedded,
                 last_error_type="OrganizationSuspendedError",
                 completed_at=datetime.now(UTC),
@@ -829,6 +868,7 @@ async def _execute_ingestion_job(
             pages_fetched=pages_fetched,
             items_discovered=items_discovered,
             items_skipped=items_skipped,
+            items_conflicted=items_conflicted,
             chunks_embedded=chunks_embedded,
             completed_at=completed_at,
         )
@@ -841,7 +881,11 @@ async def _execute_ingestion_job(
             organization_id,
             connector_config_id,
             status="active",
-            last_synced_at=completed_at,
+            # Unknown start (a checkpoint written by an older version): leave the
+            # previous watermark, so nothing can be skipped.
+            last_synced_at=(
+                run_started_at - _SYNC_OVERLAP if run_started_at is not None else None
+            ),
             config_patch=completion_config_patch,
         )
         await session.commit()
@@ -915,6 +959,7 @@ async def _execute_ingestion_job(
                 pages_fetched=pages_fetched,
                 items_discovered=items_discovered,
                 items_skipped=items_skipped,
+                items_conflicted=items_conflicted,
                 chunks_embedded=chunks_embedded,
                 last_error_type=type(exc).__name__,
                 completed_at=completed_at,
@@ -982,6 +1027,7 @@ async def _execute_ingestion_job(
                             pages_fetched=pages_fetched,
                             items_discovered=items_discovered,
                             items_skipped=items_skipped,
+                            items_conflicted=items_conflicted,
                             chunks_embedded=chunks_embedded,
                             last_error_type=type(exc).__name__,
                             completed_at=completed_at,
@@ -1117,7 +1163,7 @@ async def _process_one_item_with_retry(
                     resolved_config=resolved_config,
                     project_id=project_id,
                 )
-            if count.documents_processed == 0:
+            if count.documents_processed == 0 and not count.release_locks:
                 # This item only performed the content-hash SELECT. Keep
                 # the read transaction open until the page checkpoint
                 # rather than paying for COMMIT + a new SET LOCAL round
@@ -1157,6 +1203,47 @@ async def _process_one_item_with_retry(
     raise AssertionError("unreachable: loop above always returns or raises")
 
 
+def _attribution(row) -> tuple:
+    return (row.project_id, row.acl_permission_code, row.connector_config_id)
+
+
+async def _document_owner(
+    session: AsyncSession,
+    existing,
+    *,
+    organization_id: uuid.UUID,
+    source: str,
+    connector_id: uuid.UUID,
+    project_id: uuid.UUID,
+    internal: bool,
+) -> uuid.UUID | None:
+    """Which connector owns `existing` once `connector_id` has delivered it for
+    `project_id`, or None if it must not be touched.
+
+    Two connectors can deliver the same external id (two installations, two
+    sites). The connected owner keeps the document; another connector may update
+    it only within the same project. In a different project it is refused
+    entirely -- neither moved nor overwritten, since either would show one
+    project's content to another. That under-shares, never over-shares.
+    """
+    if internal:
+        return connector_id  # the record itself decides the project
+    owner = existing.connector_config_id
+    if owner == connector_id:
+        return connector_id
+    if owner is not None:
+        status = await repository.get_connector_status(session, owner)
+        if status is None or status == "disconnected":
+            return connector_id  # the owner is gone: take it over
+        return owner if existing.project_id == project_id else None
+    # A legacy row with no recorded owner.
+    if existing.project_id != project_id and await repository.has_connector_in_another_project(
+        session, organization_id, source, excluding=connector_id, project_id=project_id
+    ):
+        return None
+    return connector_id
+
+
 async def _process_one_item(
     session: AsyncSession,
     *,
@@ -1188,13 +1275,30 @@ async def _process_one_item(
         )
 
     organization_id = resolved_config.organization_id
+    connector_id = resolved_config.connector_config_id
+    internal = connector.source_name in INTERNAL_SOURCES
+    # Internal records belong to their incident's project, not to wherever the
+    # connector happens to be registered; one whose project is unknown is
+    # quarantined. An external source can never choose its project.
+    acl_code = required_permission(connector.source_name)
+    if internal:
+        if raw_document.project_id is not None:
+            project_id = raw_document.project_id
+        else:
+            acl_code = QUARANTINED
+    desired = (project_id, acl_code, connector_id)
+
     existing = await repository.get_latest_document(
         session, organization_id, processed.source, processed.external_id
     )
-    if existing is not None and existing.content_hash == processed.content_hash:
+    if (
+        existing is not None
+        and existing.content_hash == processed.content_hash
+        and (existing.deleted_at is not None or _attribution(existing) == desired)
+    ):
         return _ItemProcessingResult(0, 0)  # unchanged -- idempotent no-op
 
-    # Content changed (or first sight). From here on this item mutates the
+    # Content or access changed (or first sight). From here on this item mutates the
     # document's version chain, so serialize against every other writer of
     # the same logical document -- the Redis per-connector lock fails open
     # and does not cover two connector configs ingesting the same item.
@@ -1204,13 +1308,52 @@ async def _process_one_item(
     await repository.lock_document_key(
         session, organization_id, processed.source, processed.external_id
     )
+    if await repository.lock_connector_status(session, connector_id) == "disconnected":
+        # Disconnected since this job started: nothing more is written for it.
+        return _ItemProcessingResult(0, 0, release_locks=True)
     # Double-checked: a concurrent writer may have finished while we waited
     # for the lock, so what we read above may already be stale.
     existing = await repository.get_latest_document(
         session, organization_id, processed.source, processed.external_id
     )
+    owner_id = connector_id
+    if existing is not None and existing.deleted_at is None:
+        owner_id = await _document_owner(
+            session,
+            existing,
+            organization_id=organization_id,
+            source=processed.source,
+            connector_id=connector_id,
+            project_id=project_id,
+            internal=internal,
+        )
+        if owner_id is None:
+            logger.warning(
+                "ingestion_project_conflict",
+                organization_id=str(organization_id),
+                connector_config_id=str(connector_id),
+                document_id=str(existing.id),
+            )
+            return _ItemProcessingResult(0, 0, items_conflicted=1, release_locks=True)
+
     if existing is not None and existing.content_hash == processed.content_hash:
-        return _ItemProcessingResult(0, 0)  # someone else just ingested this exact content
+        if existing.deleted_at is not None or _attribution(existing) == (
+            project_id, acl_code, owner_id
+        ):
+            # someone else just ingested this exact content
+            return _ItemProcessingResult(0, 0, release_locks=True)
+        # Same content, wrong access: correct the row and its chunks. No re-embedding.
+        await repository.set_document_attribution(
+            session,
+            existing,
+            project_id=project_id,
+            acl_permission_code=acl_code,
+            connector_config_id=owner_id,
+        )
+        await retrieval_service.set_document_access(
+            session, [existing.id], acl_permission_code=acl_code, project_id=project_id
+        )
+        return _ItemProcessingResult(1, 0)
 
     next_version = (existing.version + 1) if existing is not None else 1
 
@@ -1233,6 +1376,8 @@ async def _process_one_item(
             project_id=project_id,
             title=processed.title,
             source_url=processed.source_url,
+            acl_permission_code=acl_code,
+            connector_config_id=owner_id,
         )
         await repository.replace_document_metadata(
             session, document_id=document_row.id, entries=processed.metadata_entries
@@ -1252,6 +1397,8 @@ async def _process_one_item(
             title=processed.title,
             source_url=processed.source_url,
             version=next_version,
+            acl_permission_code=acl_code,
+            connector_config_id=owner_id,
         )
         await repository.insert_document_metadata(
             session, document_id=document_row.id, entries=processed.metadata_entries

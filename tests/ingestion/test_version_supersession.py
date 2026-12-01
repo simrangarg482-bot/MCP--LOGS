@@ -41,6 +41,7 @@ from app.ingestion.schemas import DocumentMetadataEntry, RawDocument
 ORG = uuid.uuid4()
 OTHER_ORG = uuid.uuid4()
 PROJECT = uuid.uuid4()
+CONNECTOR = uuid.uuid4()
 
 _ALL_COLLECTIONS = ["documentation", "code", "conversations", "incidents"]
 
@@ -135,6 +136,7 @@ class _FakeDb:
             source_url,
             version,
             acl_permission_code=None,
+            connector_config_id=None,
         ):
             await asyncio.sleep(0)
             if await find_document_by_content_hash(
@@ -152,6 +154,7 @@ class _FakeDb:
                 source_url=source_url,
                 version=version,
                 acl_permission_code=acl_permission_code,
+                connector_config_id=connector_config_id,
                 superseded_at=None,
                 deleted_at=None,
                 metadata=[],
@@ -163,7 +166,12 @@ class _FakeDb:
         async def insert_document_metadata(session, *, document_id, entries):
             db.rows[document_id].metadata = [(e.key, e.value) for e in entries]
 
-        async def revive_document(session, row, *, version, project_id, title, source_url):
+        async def revive_document(
+            session, row, *, version, project_id, title, source_url, acl_permission_code,
+            connector_config_id,
+        ):
+            row.acl_permission_code = acl_permission_code
+            row.connector_config_id = connector_config_id
             row.superseded_at = None
             row.version = version
             row.project_id = project_id
@@ -211,6 +219,9 @@ class _FakeDb:
         async def no_tenant_context(session, organization_id):
             return None
 
+        async def lock_connector_status(session, connector_config_id):
+            return "active"
+
         for name, fn in {
             "get_latest_document": get_latest_document,
             "lock_document_key": lock_document_key,
@@ -220,6 +231,7 @@ class _FakeDb:
             "revive_document": revive_document,
             "replace_document_metadata": replace_document_metadata,
             "supersede_other_versions": supersede_other_versions,
+            "lock_connector_status": lock_connector_status,
         }.items():
             monkeypatch.setattr(repo, name, fn)
         monkeypatch.setattr(retrieval, "delete", delete)
@@ -301,7 +313,7 @@ async def _ingest(
             organization_id=org,
             connector=_Connector(source),
             raw_item={"id": external_id, "content": content, "metadata": metadata or {}},
-            resolved_config=SimpleNamespace(organization_id=org),
+            resolved_config=SimpleNamespace(organization_id=org, connector_config_id=CONNECTOR),
             project_id=PROJECT,
         )
     except BaseException:
@@ -555,7 +567,7 @@ async def test_failed_embedding_rolls_back_supersession_and_chunk_purge(db):
             organization_id=ORG,
             connector=_Connector("confluence"),
             raw_item={"id": "doc-1", "content": B},
-            resolved_config=SimpleNamespace(organization_id=ORG),
+            resolved_config=SimpleNamespace(organization_id=ORG, connector_config_id=CONNECTOR),
             project_id=PROJECT,
         )
     await session.rollback()
@@ -777,7 +789,8 @@ async def test_revive_document_clears_superseded_at_and_sets_the_new_version():
     new_project = uuid.uuid4()
 
     result = await repository.revive_document(
-        session, row, version=5, project_id=new_project, title="new", source_url="https://x"
+        session, row, version=5, project_id=new_project, title="new", source_url="https://x",
+        acl_permission_code="knowledge:read", connector_config_id=CONNECTOR,
     )
 
     assert result is row

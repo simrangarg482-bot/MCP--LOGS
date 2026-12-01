@@ -1,4 +1,5 @@
 import type { ApiError } from "@/types/common";
+import type { AuthUser } from "@/types/auth";
 import type { PermissionInfo, Role } from "@/types/roles";
 
 /** Permission code whose holders are the organization's administrators. */
@@ -10,6 +11,34 @@ export const ADMIN_PERMISSION = "tenancy:manage";
 export function canGrantRole(role: Pick<Role, "permissions">, myPermissions: readonly string[]): boolean {
   const mine = new Set(myPermissions);
   return role.permissions.every((code) => mine.has(code));
+}
+
+/** The permissions the server checks per project. The others (observability,
+ * audit, organization administration) only exist organization-wide. */
+export const PROJECT_PERMISSIONS: readonly string[] = [
+  "incident:read",
+  "incident:write",
+  "postmortem:write",
+  "postmortem:approve",
+  "knowledge:read",
+  "knowledge:review",
+];
+
+/** The role the server uses for "block all access". */
+export const BLOCK_ROLE_NAME = "project-no-access";
+
+type PermissionHolder = Pick<AuthUser, "permissions" | "projectPermissions">;
+
+/** What `user` may do on one project: an override replaces the organization set. */
+export function permissionsOnProject(user: PermissionHolder, projectId: string): string[] {
+  const override = user.projectPermissions?.find((p) => p.projectId === projectId);
+  return override ? override.permissions : user.permissions;
+}
+
+/** Held organization-wide or on at least one project. UX only. */
+export function hasPermissionAnywhere(user: PermissionHolder | null | undefined, code: string): boolean {
+  if (!user) return false;
+  return user.permissions.includes(code) || Boolean(user.projectPermissions?.some((p) => p.permissions.includes(code)));
 }
 
 /** Union of the permission codes of the roles named by `roleIds`. */
@@ -82,6 +111,18 @@ export function roleErrorMessage(error: unknown): string {
       return "That member no longer belongs to this organization.";
     case "role.not_found":
       return "That role no longer exists. Refresh and try again.";
+    case "role.used_as_project_block":
+      return "This role blocks access on one or more projects, so it can't be given permissions. Change those project memberships first, or create another role.";
+    case "project_access.changed":
+      return "This member's access changed while you were editing it. Close this dialog and try again.";
+    case "project_access.widening_unconfirmed":
+      return "This change gives the member more access. Confirm it to continue.";
+    case "project_access.not_set":
+      return "This member no longer has project-specific access.";
+    case "project_access.block_role_unavailable":
+      return `The role "${BLOCK_ROLE_NAME}" has permissions, so it can't block access. Remove its permissions or rename it.`;
+    case "project.not_found":
+      return "That project no longer exists. Refresh and try again.";
     case "permission_denied":
       return "You don't have permission to manage roles.";
     default:

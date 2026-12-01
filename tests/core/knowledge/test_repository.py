@@ -27,6 +27,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from sqlalchemy import true
 
 from app.core.knowledge import repository
 
@@ -69,7 +70,7 @@ async def test_list_proposed_documents_requires_source_manual() -> None:
     """
     session = _CapturingSession()
 
-    await repository.list_proposed_documents(session, uuid.uuid4())
+    await repository.list_proposed_documents(session, uuid.uuid4(), readable=true())
 
     where = _compile(session.statements[0])
     assert "source" in where
@@ -87,7 +88,7 @@ async def test_list_proposed_documents_still_requires_proposed_status_and_org_sc
     session = _CapturingSession()
     organization_id = uuid.uuid4()
 
-    await repository.list_proposed_documents(session, organization_id)
+    await repository.list_proposed_documents(session, organization_id, readable=true())
 
     where = _compile(session.statements[0])
     assert "status" in where
@@ -110,7 +111,7 @@ async def test_list_proposed_documents_returns_whatever_the_query_matches() -> N
     sentinel_row = object()
     session = _CapturingSession(rows=[sentinel_row])
 
-    result = await repository.list_proposed_documents(session, uuid.uuid4())
+    result = await repository.list_proposed_documents(session, uuid.uuid4(), readable=true())
 
     assert list(result) == [sentinel_row]
 
@@ -127,7 +128,9 @@ async def test_list_published_documents_applies_limit_and_offset() -> None:
     """
     session = _CapturingSession()
 
-    await repository.list_published_documents(session, uuid.uuid4(), limit=10, offset=20)
+    await repository.list_published_documents(
+        session, uuid.uuid4(), limit=10, offset=20, readable=true()
+    )
 
     sql = _compile(session.statements[0])
     assert "LIMIT 10" in sql
@@ -141,7 +144,7 @@ async def test_list_published_documents_excludes_superseded_and_soft_deleted() -
     ids keep resolving, they just aren't listed)."""
     session = _CapturingSession()
 
-    await repository.list_published_documents(session, uuid.uuid4())
+    await repository.list_published_documents(session, uuid.uuid4(), readable=true())
 
     sql = _compile(session.statements[0]).lower().replace(" ", "")
     assert "documents.superseded_atisnull" in sql
@@ -162,7 +165,7 @@ async def test_get_document_by_id_does_not_filter_superseded_rows() -> None:
 async def test_list_published_documents_defaults_to_fifty_and_zero() -> None:
     session = _CapturingSession()
 
-    await repository.list_published_documents(session, uuid.uuid4())
+    await repository.list_published_documents(session, uuid.uuid4(), readable=true())
 
     sql = _compile(session.statements[0])
     assert "LIMIT 50" in sql

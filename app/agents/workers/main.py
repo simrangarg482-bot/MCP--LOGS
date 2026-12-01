@@ -14,8 +14,10 @@ from __future__ import annotations
 from arq.cron import cron
 
 from app.agents.workers.tasks import (
+    run_action_item_reminder_task,
     run_knowledge_gap_detection_task,
     run_pattern_detection_task,
+    scheduled_action_item_reminder_scan,
     scheduled_knowledge_gap_scan,
     scheduled_pattern_detection_scan,
 )
@@ -35,7 +37,11 @@ class WorkerSettings:
     CLI command shown in this module's docstring.
     """
 
-    functions = [run_knowledge_gap_detection_task, run_pattern_detection_task]
+    functions = [
+        run_knowledge_gap_detection_task,
+        run_pattern_detection_task,
+        run_action_item_reminder_task,
+    ]
     on_startup = _on_startup
     # Daily at 02:00 -- deliberately much less frequent than ingestion's
     # hourly reconciliation: a documentation gap is, by definition, a
@@ -60,6 +66,8 @@ class WorkerSettings:
     cron_jobs = [
         cron(scheduled_knowledge_gap_scan, hour=2, minute=0),
         cron(scheduled_pattern_detection_scan, hour={0, 6, 12, 18}, minute=0),
+        # Action-item reminders: daily, in working hours. A no-op while disabled.
+        cron(scheduled_action_item_reminder_scan, hour=8, minute=0),
     ]
     redis_settings = build_redis_settings()
     # See `app.ingestion.workers.main.WorkerSettings.queue_name`'s comment --

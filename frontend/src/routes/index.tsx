@@ -34,6 +34,7 @@ import { SettingsLayout } from "@/pages/settings/SettingsLayout";
 import { OrganizationSettingsPage } from "@/pages/settings/OrganizationSettingsPage";
 import { ProjectSettingsPage } from "@/pages/settings/ProjectSettingsPage";
 import { UsersSettingsPage } from "@/pages/settings/UsersSettingsPage";
+import { ProjectAccessSettingsPage } from "@/pages/settings/ProjectAccessSettingsPage";
 import { SsoSettingsPage } from "@/pages/settings/SsoSettingsPage";
 import { ProvisioningSettingsPage } from "@/pages/settings/ProvisioningSettingsPage";
 import { ConnectorsSettingsPage } from "@/pages/settings/ConnectorsSettingsPage";
@@ -110,6 +111,7 @@ export const router = createBrowserRouter([
               { path: "organization", element: <OrganizationSettingsPage /> },
               { path: "project", element: <ProjectSettingsPage /> },
               { path: "users", element: <UsersSettingsPage /> },
+              { path: "project-access", element: <ProjectAccessSettingsPage /> },
               { path: "sso", element: <SsoSettingsPage /> },
               { path: "provisioning", element: <ProvisioningSettingsPage /> },
               { path: "connectors", element: <ConnectorsSettingsPage /> },

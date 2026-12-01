@@ -21,6 +21,33 @@ export interface Role {
   permissions: string[];
   /** Members of *this* organization currently holding the role. */
   memberCount: number;
+  /** Project memberships (person and project pairs) that use the role. */
+  projectMembershipCount?: number;
+}
+
+/** `core.users.role_schemas.ProjectMemberAccess`: one organization member's
+ * access to one project. */
+export interface ProjectMemberAccess {
+  userId: UUID;
+  displayName: string;
+  email: string;
+  isActive: boolean;
+  /** A project membership replaces the organization-level permissions. */
+  hasOverride: boolean;
+  roleIds: UUID[];
+  roles: string[];
+  organizationPermissions: string[];
+  effectivePermissions: string[];
+  /** An override that grants nothing. */
+  blocked: boolean;
+}
+
+/** `PUT .../projects/{projectId}/members/{userId}/roles` body. */
+export interface ProjectAccessRequest {
+  roleIds?: string[];
+  denyAll?: boolean;
+  expectedRoleIds: string[];
+  confirmWidening?: boolean;
 }
 
 export interface RoleRequest {

@@ -62,6 +62,7 @@ _ALL_PERMISSION_CODES = [
     "incident:write",
     "postmortem:write",
     "postmortem:approve",
+    "knowledge:read",
     "knowledge:review",
     "observability:read",
     "audit:read",

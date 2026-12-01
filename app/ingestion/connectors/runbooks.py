@@ -62,7 +62,6 @@ this source.
 
 from __future__ import annotations
 
-import json
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -70,6 +69,7 @@ from typing import Any
 
 from app.core.incidents import reads as incidents_reads
 from app.database.session import session_scope, set_tenant_context
+from app.ingestion.connectors.cursors import decode_cursor, encode_cursor
 from app.ingestion.schemas import FetchResult, RawDocument, ResolvedConnectorConfig
 from app.shared.config.logging import get_logger
 from app.shared.schemas import Identity
@@ -135,11 +135,11 @@ class RunbooksConnector:
         """Fetch one page of approved/published postmortems for
         `client.organization_id`.
 
-        `cursor` is this connector's own opaque JSON envelope
-        `{"offset": int}` -- see module docstring's point 2 on why this
-        opens its own short-lived session rather than receiving one.
+        `cursor` is a keyset position (`connectors.cursors`) -- see module
+        docstring's point 2 on why this opens its own short-lived session rather
+        than receiving one.
         """
-        offset = self._decode_cursor(cursor)
+        after = decode_cursor(cursor)
 
         async with session_scope() as session:
             # Same RLS gap as `IncidentsConnector.fetch_batch` -- this
@@ -152,44 +152,48 @@ class RunbooksConnector:
                 session,
                 client.organization_id,
                 since=since,
-                offset=offset,
+                after=after,
                 limit=_PAGE_SIZE,
             )
+            project_ids = await incidents_reads.get_incident_project_ids(
+                session,
+                client.organization_id,
+                [postmortem.incident_id for postmortem in postmortems],
+            )
 
-        items = [postmortem.model_dump(mode="json") for postmortem in postmortems]
+        items = []
+        for postmortem in postmortems:
+            item = postmortem.model_dump(mode="json")
+            project_id = project_ids.get(postmortem.incident_id)
+            item["project_id"] = str(project_id) if project_id is not None else None
+            items.append(item)
 
         has_more = len(items) == _PAGE_SIZE
-        next_state = {"offset": offset + len(items)}
-
-        return FetchResult(
-            items=items,
-            next_cursor=json.dumps(next_state) if has_more else None,
-            has_more=has_more,
+        next_cursor = (
+            encode_cursor(postmortems[-1].updated_at, postmortems[-1].id) if has_more else None
         )
+
+        return FetchResult(items=items, next_cursor=next_cursor, has_more=has_more)
 
     def normalize(self, raw_item: Any) -> RawDocument:
         """Convert one raw postmortem dict (a `Postmortem.model_dump(mode=
         "json")`) into a `RawDocument`.
 
-        Content is synthesized from `root_cause` + `action_items` -- a
-        postmortem has no single free-text body the way a Jira issue's
-        description or a Confluence page's storage-format body does, so this
-        is this connector's own interpretive step (still `normalize`'s job,
-        not the processing pipeline's -- PROJECT_PLAN.md section 4.1).
+        Content is synthesized from `root_cause` -- a postmortem has no
+        single free-text body the way a Jira issue's description or a
+        Confluence page's storage-format body does, so this is this
+        connector's own interpretive step (still `normalize`'s job, not the
+        processing pipeline's -- PROJECT_PLAN.md section 4.1).
+
+        Action items are deliberately NOT indexed. Their owners, statuses and
+        later edits are managed in the action-item ledger under project-level
+        authorization, which search results do not apply, and a copy here
+        would also go stale.
         """
         postmortem_id = raw_item["id"]
         incident_id = raw_item["incident_id"]
         root_cause = raw_item.get("root_cause") or "(no root cause recorded)"
-        action_items = raw_item.get("action_items") or []
-
-        lines = [f"Root cause: {root_cause}"]
-        if action_items:
-            lines.append("")
-            lines.append("Action items:")
-            for item in action_items:
-                owner_suffix = f" (owner: {item['owner']})" if item.get("owner") else ""
-                lines.append(f"- [{item['status']}] {item['description']}{owner_suffix}")
-        content = "\n".join(lines)
+        content = f"Root cause: {root_cause}"
 
         metadata: dict[str, str] = {
             "incident_id": str(incident_id),
@@ -206,19 +210,9 @@ class RunbooksConnector:
             title=f"Postmortem: incident {incident_id}",
             source_url=None,
             metadata=metadata,
+            project_id=raw_item.get("project_id"),
         )
 
     async def close(self, client: _RunbooksClient) -> None:
         """No-op -- `authenticate` opened no external connection to close."""
         return None
-
-    @staticmethod
-    def _decode_cursor(cursor: str | None) -> int:
-        """Parse this connector's opaque cursor envelope back into
-        `offset`, defaulting to 0 when `cursor` is None (a full sync's first
-        page, or an incremental sync's first page for this run).
-        """
-        if cursor is None:
-            return 0
-        state = json.loads(cursor)
-        return int(state["offset"])

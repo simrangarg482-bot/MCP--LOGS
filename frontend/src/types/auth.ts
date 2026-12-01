@@ -15,6 +15,14 @@ export interface AuthUser {
   // actions for UX; the backend remains authoritative and re-checks every
   // request regardless of what this array says.
   permissions: string[];
+  // Project overrides from `GET /auth/me`: on these projects the listed codes
+  // replace `permissions` (an empty list means blocked).
+  projectPermissions?: ProjectPermissions[];
+}
+
+export interface ProjectPermissions {
+  projectId: string;
+  permissions: string[];
 }
 
 export interface SessionTokens {

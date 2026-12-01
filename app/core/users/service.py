@@ -12,8 +12,9 @@ require project-level authorization.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime, timezone
+from typing import NamedTuple
 
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +24,7 @@ from app.core.users import repository, role_repository
 from app.core.users.permissions import BUILTIN_ADMIN_ROLE_DESCRIPTION
 from app.core.users.schemas import (
     OrganizationMember,
+    ProjectPermissions,
     UserCredentialLookup,
     UserEmailState,
     UserProfile,
@@ -228,6 +230,8 @@ async def get_user_profile(
         session, user_id, organization_id
     )
 
+    overrides = await repository.get_project_permission_map(session, user_id, organization_id)
+
     return UserProfile(
         id=user.id,
         email=user.email,
@@ -235,6 +239,10 @@ async def get_user_profile(
         is_active=user.is_active,
         roles=tuple(role_names),
         permissions=tuple(sorted(permission_codes)),
+        project_permissions=tuple(
+            ProjectPermissions(project_id=project_id, permissions=tuple(sorted(codes)))
+            for project_id, codes in sorted(overrides.items(), key=lambda item: str(item[0]))
+        ),
         created_at=user.created_at,
         updated_at=user.updated_at,
     )
@@ -481,6 +489,57 @@ async def is_organization_member(
 ) -> bool:
     """Whether `user_id` currently holds a role in `organization_id`."""
     return await repository.is_organization_member(session, user_id, organization_id)
+
+
+class AssignableMember(NamedTuple):
+    user_id: uuid.UUID
+    email: str
+    display_name: str
+
+
+async def get_assignable_member(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    user_id: uuid.UUID,
+    project_id: uuid.UUID,
+    *,
+    permission_code: str = "incident:read",
+) -> AssignableMember | None:
+    """The person, if work in `project_id` may be given to them: an active,
+    non-deactivated member of `organization_id` who holds `permission_code` on
+    that project. Assigning never grants access, so someone who could not see
+    the item is not assignable. Needs the tenant context.
+    """
+    if not await repository.is_organization_member(session, user_id, organization_id):
+        return None
+    deactivated, _epoch = await repository.get_member_access_state(session, organization_id, user_id)
+    if deactivated:
+        return None
+    user = await repository.get_by_id(session, user_id)
+    if user is None or not user.is_active:
+        return None
+    member = Identity(
+        kind=ActorKind.USER,
+        subject=str(user_id),
+        organization_id=organization_id,
+        user_id=user_id,
+        permissions=frozenset(
+            await repository.get_permission_codes(session, user_id, organization_id)
+        ),
+        project_permissions=await repository.get_project_permission_map(
+            session, user_id, organization_id
+        ),
+    )
+    if not member.has_permission(permission_code, project_id=project_id):
+        return None
+    return AssignableMember(user_id=user_id, email=user.email, display_name=user.display_name)
+
+
+async def get_member_summaries(
+    session: AsyncSession, organization_id: uuid.UUID, user_ids: Collection[uuid.UUID]
+) -> dict[uuid.UUID, tuple[str, bool]]:
+    """`{user_id: (display_name, is_active_member)}` -- see the repository function."""
+    return await repository.list_member_summaries(session, organization_id, list(user_ids))
 
 
 async def lock_user_for_deletion(session: AsyncSession, user_id: uuid.UUID) -> bool:

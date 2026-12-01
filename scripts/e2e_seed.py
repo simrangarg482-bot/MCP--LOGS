@@ -158,7 +158,7 @@ async def main() -> None:
             kind=ActorKind.AGENT,
             subject="e2e_seed",
             organization_id=org_alpha.id,
-            permissions=frozenset({"knowledge:review"}),
+            permissions=frozenset({"knowledge:review", "knowledge:read"}),
         )
         existing_proposals = await knowledge_service.list_proposed_documents(session, review_actor, org_alpha.id)
         if any(doc.title == PROPOSED_DOCUMENT_TITLE for doc in existing_proposals):

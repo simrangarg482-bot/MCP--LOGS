@@ -52,6 +52,7 @@ from app.core.audit.service import record_audit_event
 from app.core.exceptions import NotFoundError, ValidationError
 from app.core.graph import repository as graph_repository
 from app.core.incidents import repository as incidents_repository
+from app.core.knowledge import access as document_access
 from app.core.knowledge import repository as knowledge_repository
 from app.core.proactive import contract, repository
 from app.core.proactive.schemas import (
@@ -69,8 +70,8 @@ from app.shared.schemas import Identity
 logger = get_logger(__name__)
 
 _INCIDENT_READ_PERMISSION = "incident:read"
-_REVIEW_PERMISSION = "knowledge:review"
 _DETECTOR_AGENT_NAME = "pattern_detection_agent"
+_LIST_BATCH = 200
 
 
 def _fingerprint(finding_type: str, *canonical_key_parts: str) -> str:
@@ -438,15 +439,7 @@ async def _resolve_evidence(
 
     if entity_type == "document":
         row = await knowledge_repository.get_document_by_id(session, entity_id)
-        if (
-            row is None
-            or row.organization_id != actor.organization_id
-            or row.deleted_at is not None
-        ):
-            return None
-        if row.status != "published" and not actor.has_permission(
-            _REVIEW_PERMISSION, project_id=row.project_id
-        ):
+        if not await document_access.can_read_document(session, actor, row):
             return None
         return FindingEvidenceRef(
             entity_type="document", entity_id=row.id, role=role, label=row.title
@@ -457,7 +450,7 @@ async def _resolve_evidence(
 
 async def _visible_evidence_and_recomputed_support(
     session: AsyncSession, actor: Identity, finding: ProactiveFindingRow
-) -> tuple[list[FindingEvidenceRef], int] | None:
+) -> tuple[list[FindingEvidenceRef], int, tuple[str, str] | None] | None:
     """`None` means "invisible to this actor, in full" -- either the
     finding-level scope gate failed, or what remains visible no longer
     clears the finding type's own threshold. Otherwise, the evidence this
@@ -483,7 +476,40 @@ async def _visible_evidence_and_recomputed_support(
 
     if support < spec.minimum_support:
         return None
-    return resolved, support
+    # The stored text states the unscoped count (and dates and names drawn from
+    # all the evidence). Unless this actor sees all of it, it is rewritten.
+    text = None
+    if len(resolved) != len(evidence_rows) or support != finding.support_count:
+        text = _visible_text(finding.finding_type, resolved, support)
+    return resolved, support, text
+
+
+def _visible_text(
+    finding_type: str, evidence: list[FindingEvidenceRef], support: int
+) -> tuple[str, str]:
+    """`(title, summary)` built from the visible evidence only."""
+    if finding_type == "incident_multi_document":
+        anchor = next((ref.label for ref in evidence if ref.entity_type == "incident"), None)
+        subject = f"'{anchor}'" if anchor else "an incident"
+        return (
+            f"{support} documents linked to {subject}",
+            f"{support} documents are connected to this incident via the knowledge graph's "
+            "`documents` relationship.",
+        )
+    if finding_type == "recurring_incident_severity":
+        return (
+            f"{support} high/critical incidents in the last "
+            f"{contract.RECURRING_SEVERITY_WINDOW_DAYS} days",
+            f"{support} high or critical incidents were created in this project.",
+        )
+    return ("Pattern detected", "Supporting records are listed below.")
+
+
+def _scoped_fields(support: int, text: tuple[str, str] | None) -> dict:
+    fields: dict = {"support_count": support}
+    if text is not None:
+        fields["title"], fields["summary"] = text
+    return fields
 
 
 # --------------------------------------------------------------------------
@@ -502,32 +528,40 @@ async def list_findings(
 ) -> list[ProactiveFinding]:
     """Every finding this actor may see, most-recently-seen first.
 
-    A returned page can contain FEWER than `limit` rows even when more
-    exist for this organization: rows are fetched by the DB-level filters
-    first, then each is independently authorized (and its `support_count`
-    recomputed to what this actor may see) in Python, since project
-    permission lives on `Identity`, not on this row -- there is no SQL
-    predicate to push that into. An honest, documented tradeoff, not a bug;
-    findings are a low-volume, dashboard-style read, not a hot path that
-    needs precise offset pagination.
+    `limit` and `offset` count VISIBLE findings, so a page's size says nothing
+    about findings hidden from this actor. Each row is authorized (and its
+    `support_count` recomputed) in Python, so rows are read in batches until the
+    page is full; findings are a low-volume, dashboard-style read.
     """
-    rows = await repository.list_findings(
-        session,
-        organization_id=actor.organization_id,
-        status=status,
-        finding_type=finding_type,
-        limit=limit,
-        offset=offset,
-    )
     visible: list[ProactiveFinding] = []
-    for row in rows:
-        resolved = await _visible_evidence_and_recomputed_support(session, actor, row)
-        if resolved is None:
-            continue
-        _evidence, support = resolved
-        visible.append(
-            ProactiveFinding.model_validate(row).model_copy(update={"support_count": support})
+    skip, read = offset, 0
+    while len(visible) < limit:
+        rows = await repository.list_findings(
+            session,
+            organization_id=actor.organization_id,
+            status=status,
+            finding_type=finding_type,
+            limit=_LIST_BATCH,
+            offset=read,
         )
+        read += len(rows)
+        for row in rows:
+            resolved = await _visible_evidence_and_recomputed_support(session, actor, row)
+            if resolved is None:
+                continue
+            if skip:
+                skip -= 1
+                continue
+            _evidence, support, text = resolved
+            visible.append(
+                ProactiveFinding.model_validate(row).model_copy(
+                    update=_scoped_fields(support, text)
+                )
+            )
+            if len(visible) == limit:
+                break
+        if len(rows) < _LIST_BATCH:
+            break
     return visible
 
 
@@ -557,9 +591,9 @@ async def get_finding(
             detail={"finding_id": str(finding_id)},
         )
 
-    evidence_refs, support = resolved
-    base = ProactiveFinding.model_validate(row).model_dump(exclude={"support_count"})
-    return FindingDetail(**base, support_count=support, supporting_entities=evidence_refs)
+    evidence_refs, support, text = resolved
+    base = ProactiveFinding.model_validate(row).model_copy(update=_scoped_fields(support, text))
+    return FindingDetail(**base.model_dump(), supporting_entities=evidence_refs)
 
 
 # --------------------------------------------------------------------------

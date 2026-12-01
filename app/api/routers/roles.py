@@ -14,15 +14,17 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Response
+from fastapi import APIRouter, Query, Response
 
 from app.api.deps import CurrentIdentity, DbSession
-from app.core.users import role_service
+from app.core.users import project_access_service, role_service
 from app.core.users.role_schemas import (
     MemberRoleAdd,
     MemberRoles,
     MemberRolesSet,
     PermissionInfo,
+    ProjectAccessSet,
+    ProjectMemberAccess,
     Role,
     RoleCreate,
     RoleUpdate,
@@ -117,3 +119,67 @@ async def remove_member_role(
     session: DbSession,
 ) -> MemberRoles:
     return await role_service.remove_member_role(session, actor, organization_id, user_id, role_id)
+
+
+_PROJECT_MEMBERS = "/organizations/{organization_id}/projects/{project_id}/members"
+
+
+@router.get(_PROJECT_MEMBERS, response_model=list[ProjectMemberAccess])
+async def list_project_access(
+    organization_id: uuid.UUID, project_id: uuid.UUID, actor: CurrentIdentity, session: DbSession
+) -> list[ProjectMemberAccess]:
+    """Every organization member with their access to this project."""
+    return await project_access_service.list_project_access(
+        session, actor, organization_id, project_id
+    )
+
+
+@router.get(_PROJECT_MEMBERS + "/{user_id}/roles", response_model=ProjectMemberAccess)
+async def get_project_access(
+    organization_id: uuid.UUID,
+    project_id: uuid.UUID,
+    user_id: uuid.UUID,
+    actor: CurrentIdentity,
+    session: DbSession,
+) -> ProjectMemberAccess:
+    return await project_access_service.get_project_access(
+        session, actor, organization_id, project_id, user_id
+    )
+
+
+@router.put(_PROJECT_MEMBERS + "/{user_id}/roles", response_model=ProjectMemberAccess)
+async def set_project_access(
+    organization_id: uuid.UUID,
+    project_id: uuid.UUID,
+    user_id: uuid.UUID,
+    data: ProjectAccessSet,
+    actor: CurrentIdentity,
+    session: DbSession,
+) -> ProjectMemberAccess:
+    """Add the person to the project, change their roles there, or block them."""
+    return await project_access_service.set_project_access(
+        session, actor, organization_id, project_id, user_id, data
+    )
+
+
+@router.delete(_PROJECT_MEMBERS + "/{user_id}/roles", response_model=ProjectMemberAccess)
+async def remove_project_access(
+    organization_id: uuid.UUID,
+    project_id: uuid.UUID,
+    user_id: uuid.UUID,
+    actor: CurrentIdentity,
+    session: DbSession,
+    expected_role_ids: list[uuid.UUID] = Query(),
+    confirm_widening: bool = False,
+) -> ProjectMemberAccess:
+    """Remove the override. The organization-level rights apply again, which can
+    give MORE access; that needs `confirm_widening`."""
+    return await project_access_service.remove_project_access(
+        session,
+        actor,
+        organization_id,
+        project_id,
+        user_id,
+        expected_role_ids=expected_role_ids,
+        confirm_widening=confirm_widening,
+    )

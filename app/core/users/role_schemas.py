@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 #: Letters/digits first, then letters, digits, space, `_`, `.`, `-`. Keeps names
 #: printable and unambiguous in the UI, the audit log and the invitation form.
@@ -60,6 +60,8 @@ class Role(BaseModel):
     permissions: tuple[str, ...] = ()
     #: Number of members of the requesting organization holding this role.
     member_count: int = 0
+    #: Number of project memberships (person and project) that use this role.
+    project_membership_count: int = 0
 
 
 class RoleCreate(BaseModel):
@@ -122,3 +124,50 @@ class MemberRoles(BaseModel):
     user_id: uuid.UUID
     role_ids: tuple[uuid.UUID, ...]
     roles: tuple[str, ...]
+
+
+# --- project access ----------------------------------------------------------
+
+
+class ProjectAccessSet(BaseModel):
+    """Replace one person's access override on one project: either the roles
+    that apply there, or an explicit block. There is no "empty list" form, so a
+    block is never written, or lifted, by omission.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    role_ids: list[uuid.UUID] = Field(default_factory=list, max_length=20)
+    deny_all: bool = False
+    #: The role ids the caller was looking at (empty: no override). The change
+    #: is refused if they no longer match.
+    expected_role_ids: list[uuid.UUID] = Field(max_length=100)
+    #: Required to lift an existing block.
+    confirm_widening: bool = False
+
+    @model_validator(mode="after")
+    def _one_form(self) -> ProjectAccessSet:
+        if self.deny_all == bool(self.role_ids):
+            raise ValueError("Give either role_ids or deny_all, not both and not neither.")
+        return self
+
+
+class ProjectMemberAccess(BaseModel):
+    """One organization member's access to one project."""
+
+    model_config = ConfigDict(frozen=True)
+
+    user_id: uuid.UUID
+    display_name: str
+    email: str
+    is_active: bool
+    #: True when a project membership replaces the organization-level rights.
+    has_override: bool
+    role_ids: tuple[uuid.UUID, ...] = ()
+    roles: tuple[str, ...] = ()
+    #: Rights held organization-wide (what applies without an override).
+    organization_permissions: tuple[str, ...] = ()
+    #: Rights that actually apply on this project.
+    effective_permissions: tuple[str, ...] = ()
+    #: An override that grants nothing: every permission denied on this project.
+    blocked: bool = False

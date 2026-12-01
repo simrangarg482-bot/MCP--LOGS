@@ -18,8 +18,8 @@ const FOCUSABLE_SELECTOR = [
  *  - keeps Tab/Shift+Tab cycling within the container,
  *  - restores focus to the previously focused element once deactivated.
  *
- * Follows the same small useEffect-based pattern as useClickOutside/
- * useMediaQuery rather than pulling in a focus-trap library.
+ * Follows the same small useEffect-based pattern as useClickOutside rather
+ * than pulling in a focus-trap library.
  */
 export function useFocusTrap(containerRef: RefObject<HTMLElement>, active: boolean): void {
   const previouslyFocused = useRef<HTMLElement | null>(null);

@@ -23,6 +23,45 @@ from app.shared.schemas import Identity
 
 logger = get_logger(__name__)
 
+# Records about content. Older ones carry titles of restricted material, and
+# `audit:read` is organization-wide, so free text in them is withheld on read.
+# The stored rows are append-only and are not rewritten.
+_CONTENT_RESOURCE_TYPES = frozenset(
+    {
+        "action_item", "agent_execution", "agent_memory", "answer_feedback", "document",
+        "incident", "incident_timeline", "knowledge_gap_report", "knowledge_graph_edge",
+        "postmortem", "proactive_finding",
+    }
+)
+_FREE_TEXT_KEYS = frozenset(
+    {
+        "comment", "content", "description", "note", "query", "root_cause",
+        "suggested_topic", "summary", "title", "topic",
+    }
+)
+_WITHHELD = "[withheld]"
+
+
+def _withhold_free_text(value: object) -> object:
+    if isinstance(value, dict):
+        return {
+            key: _WITHHELD if key in _FREE_TEXT_KEYS else _withhold_free_text(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_withhold_free_text(item) for item in value]
+    return value
+
+
+def _readable_entry(row: object) -> AuditLogEntry:
+    entry = AuditLogEntry.model_validate(row)
+    if entry.resource_type not in _CONTENT_RESOURCE_TYPES or entry.event_metadata is None:
+        return entry
+    return entry.model_copy(
+        update={"event_metadata": _withhold_free_text(entry.event_metadata)}
+    )
+
+
 # Phase 2C addition: `query_audit_log` previously had no permission gate at
 # all beyond tenant match -- harmless while nothing called it, but exposing
 # a full org-wide audit trail to any authenticated member the moment a REST
@@ -122,4 +161,4 @@ async def query_audit_log(
     _ensure_same_organization(actor, organization_id)
     require_permission(actor, _AUDIT_READ_PERMISSION)
     rows = await repository.list_entries(session, organization_id, query)
-    return [AuditLogEntry.model_validate(row) for row in rows]
+    return [_readable_entry(row) for row in rows]

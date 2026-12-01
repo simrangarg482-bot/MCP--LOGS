@@ -58,7 +58,7 @@ def ds():
 
 
 def _filters(ds, slug, *, projects=None, perms=(), repo=None) -> SearchFilters:
-    return SearchFilters(
+    return SearchFilters(grants=(), enforcement="off", 
         organization_id=ds.org_id(slug),
         project_ids=None if projects is None else [ds.project_id(slug, i) for i in projects],
         repository=repo,

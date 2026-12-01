@@ -165,6 +165,10 @@ def _knowledge_chunk(metadata: dict[str, str] | None = None, content: str = "run
     )
 
 
+async def _no_default_project(session, organization_id):
+    return None
+
+
 @pytest.mark.asyncio
 async def test_gather_knowledge_evidence_excludes_github_tagged_chunks(monkeypatch) -> None:
     """The complementary filter to `_gather_code_evidence`'s: a chunk with
@@ -185,7 +189,7 @@ async def test_gather_knowledge_evidence_excludes_github_tagged_chunks(monkeypat
     result = await _gather_knowledge_evidence(
         session=None,
         query="checkout failing",
-        filters=SearchFilters(organization_id=uuid.uuid4()),
+        filters=SearchFilters(grants=(), enforcement="off", organization_id=uuid.uuid4()),
         retry_count={},
     )
 
@@ -207,7 +211,7 @@ async def test_gather_knowledge_evidence_returns_non_github_documentation_chunks
     result = await _gather_knowledge_evidence(
         session=None,
         query="payment worker stuck",
-        filters=SearchFilters(organization_id=uuid.uuid4()),
+        filters=SearchFilters(grants=(), enforcement="off", organization_id=uuid.uuid4()),
         retry_count={},
     )
 
@@ -233,7 +237,7 @@ async def test_gather_knowledge_evidence_logs_and_skips_on_failure(monkeypatch) 
     result = await _gather_knowledge_evidence(
         session=None,
         query="q",
-        filters=SearchFilters(organization_id=uuid.uuid4()),
+        filters=SearchFilters(grants=(), enforcement="off", organization_id=uuid.uuid4()),
         retry_count={},
     )
 
@@ -261,7 +265,7 @@ async def test_gather_evidence_includes_knowledge_source_in_priority_order(monke
     async def fake_knowledge(session, query, filters, retry_count):
         return [knowledge_item]
 
-    async def fake_postmortem(session, actor, retry_count, existing_evidence):
+    async def fake_postmortem(session, actor, retry_count, existing_evidence, *, project_id):
         return []
 
     monkeypatch.setattr(evidence_module, "_gather_code_evidence", fake_code)
@@ -320,7 +324,7 @@ async def test_gather_postmortem_evidence_deduplicates_by_incident_id(monkeypatc
     incident_id = uuid.uuid4()
     postmortem = _postmortem(incident_id=incident_id)
 
-    async def fake_list_recent(session, actor, organization_id, limit):
+    async def fake_list_recent(session, actor, organization_id, limit, project_id):
         return [postmortem]
 
     monkeypatch.setattr(evidence_module.incidents_service, "list_recent_postmortems", fake_list_recent)
@@ -345,7 +349,7 @@ async def test_gather_postmortem_evidence_preserves_distinct_postmortems(monkeyp
     postmortem_a = _postmortem()
     postmortem_b = _postmortem()
 
-    async def fake_list_recent(session, actor, organization_id, limit):
+    async def fake_list_recent(session, actor, organization_id, limit, project_id):
         return [postmortem_a, postmortem_b]
 
     monkeypatch.setattr(evidence_module.incidents_service, "list_recent_postmortems", fake_list_recent)
@@ -385,7 +389,7 @@ async def test_gather_evidence_preserves_unrelated_runbook_evidence(monkeypatch)
     async def fake_slack(session, query, filters, retry_count):
         return []
 
-    async def fake_list_recent(session, actor, organization_id, limit):
+    async def fake_list_recent(session, actor, organization_id, limit, project_id):
         return [postmortem]
 
     monkeypatch.setattr(evidence_module, "_gather_code_evidence", fake_code)
@@ -430,7 +434,7 @@ async def test_gather_evidence_dedup_does_not_remove_github_or_slack_evidence(mo
     async def fake_slack(session, query, filters, retry_count):
         return [slack_item]
 
-    async def fake_list_recent(session, actor, organization_id, limit):
+    async def fake_list_recent(session, actor, organization_id, limit, project_id):
         return [postmortem]
 
     monkeypatch.setattr(evidence_module, "_gather_code_evidence", fake_code)
@@ -476,7 +480,7 @@ async def test_gather_evidence_priority_order_unchanged_when_no_duplicate(monkey
     async def fake_slack(session, query, filters, retry_count):
         return [slack_item]
 
-    async def fake_list_recent(session, actor, organization_id, limit):
+    async def fake_list_recent(session, actor, organization_id, limit, project_id):
         return [postmortem]
 
     monkeypatch.setattr(evidence_module, "_gather_code_evidence", fake_code)
@@ -738,6 +742,7 @@ async def test_non_admin_investigator_gets_live_evidence_with_the_real_token(mon
         return [row]
 
     monkeypatch.setattr(real_tenancy.repository, "list_connector_configs", fake_rows)
+    monkeypatch.setattr(real_tenancy.repository, "get_default_project", _no_default_project)
     fake_github = _FakeLiveSource([_item("commit", "r1")])
     monkeypatch.setattr(evidence_module, "_LIVE_SOURCES", {"github": fake_github})
     _stub_incident(monkeypatch, incident=_incident(organization_id, project_id))
@@ -935,7 +940,7 @@ async def _gather_with_status(monkeypatch, *, incident_id, indexed=()):
     async def nothing(session, query, filters, retry_count):
         return []
 
-    async def no_postmortems(session, actor, retry_count, existing_evidence):
+    async def no_postmortems(session, actor, retry_count, existing_evidence, *, project_id):
         return []
 
     monkeypatch.setattr(evidence_module, "_gather_code_evidence", fake_code)
@@ -1063,6 +1068,7 @@ async def test_monitoring_only_reports_no_implemented_live_source_and_decrypts_n
         return []
 
     monkeypatch.setattr(real_tenancy.repository, "list_connector_configs", fake_rows)
+    monkeypatch.setattr(real_tenancy.repository, "get_default_project", _no_default_project)
     monkeypatch.setattr(real_tenancy, "decrypt_secret", decrypt_must_not_run)
     monkeypatch.setattr(MonitoringLiveSource, "fetch_live_evidence", spy_fetch)
     _stub_incident(monkeypatch, incident=_incident(organization_id))
@@ -1090,6 +1096,7 @@ async def test_github_ok_plus_monitoring_stub_reports_github_ok_and_monitoring_n
         return [github_row, monitoring_row]
 
     monkeypatch.setattr(real_tenancy.repository, "list_connector_configs", fake_rows)
+    monkeypatch.setattr(real_tenancy.repository, "get_default_project", _no_default_project)
     github_item = _item("commit", "r1")
     fake_github = _FakeLiveSource([github_item])
     monkeypatch.setattr(

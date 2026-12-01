@@ -67,6 +67,9 @@ export interface TimelineInvestigationEventData {
   hypotheses: RootCauseHypothesis[];
   suggestedOwnerTeam: string | null;
   suggestedNextSteps: string[];
+  // Present when this reader may not see some of the saved evidence; the
+  // generated text is then withheld too.
+  restricted?: boolean;
 }
 
 export interface TimelineEntry {

@@ -45,6 +45,16 @@ def _admin(organization_id: uuid.UUID) -> Identity:
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_internal_connector_provisioning(monkeypatch) -> None:
+    """Covered on real PostgreSQL in `tests/security`."""
+
+    async def fake_provision(session, organization_id):
+        return []
+
+    monkeypatch.setattr(tenancy_service, "provision_internal_connectors", fake_provision)
+
+
 class _FakeConnectorConfigRow:
     def __init__(self, **kwargs: object) -> None:
         now = datetime.now(timezone.utc)
@@ -256,6 +266,21 @@ async def test_disconnect_connector_sets_status_disconnected_not_a_hard_delete(m
         fake_update_connector_config_sync_status,
     )
     monkeypatch.setattr(tenancy_service, "record_audit_event", fake_record_audit_event)
+    quarantined = [uuid.uuid4()]
+
+    async def fake_quarantine(session, org_id, config_id):
+        assert captured["status"] == "disconnected"  # status first: it takes the row lock
+        return quarantined
+
+    async def fake_set_document_access(session, document_ids, **kwargs):
+        captured["access"] = (document_ids, kwargs)
+
+    monkeypatch.setattr(
+        tenancy_service.repository, "quarantine_connector_documents", fake_quarantine
+    )
+    monkeypatch.setattr(
+        tenancy_service.retrieval_service, "set_document_access", fake_set_document_access
+    )
 
     result = await tenancy_service.disconnect_connector(
         None, actor, organization_id, connector_config_id
@@ -265,6 +290,7 @@ async def test_disconnect_connector_sets_status_disconnected_not_a_hard_delete(m
     assert captured["config_id"] == connector_config_id
     assert captured["status"] == "disconnected"
     assert captured["audit_kwargs"]["action"] == "connector_config.disconnect"
+    assert captured["access"] == (quarantined, {"acl_permission_code": "system:quarantined"})
     assert captured["audit_actor"] is actor
 
 

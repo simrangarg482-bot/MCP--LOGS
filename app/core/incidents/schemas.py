@@ -21,7 +21,7 @@ just expose it.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -136,6 +136,13 @@ class ActionItem(BaseModel):
     description: str
     owner: str | None = None
     status: ActionItemStatus = "open"
+    # Set once the item has a ledger row (`app.core.action_items`). All optional:
+    # items stored before the ledger, and older clients, carry none of them.
+    id: uuid.UUID | None = None
+    due_date: date | None = None
+    owner_user_id: uuid.UUID | None = None
+    external_ticket_url: str | None = None
+    version: int | None = None
 
 
 class Postmortem(BaseModel):

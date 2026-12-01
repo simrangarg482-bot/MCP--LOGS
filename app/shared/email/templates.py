@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from html import escape
 
 from app.shared.email.messages import EmailMessage
@@ -149,6 +150,59 @@ def render_invitation_email(
         "If you were not expecting this invitation, ignore this email &mdash; nothing happens and no "
         "account is created unless you accept it. EKIP will never ask for your password by email.</p>"
         "</div></div>"
+    )
+    return EmailMessage(to=to, subject=subject, text=text, html=html)
+
+
+# --- action-item reminders ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ActionItemReminderEntry:
+    description: str
+    due_date: date
+    overdue: bool
+    link: str
+
+
+def render_action_item_reminder_email(
+    *, to: str, recipient_name: str, entries: Sequence[ActionItemReminderEntry]
+) -> EmailMessage:
+    """One digest of the recipient's due-soon and overdue action items. Carries
+    each item's description, due date and a sign-in-protected link -- no incident
+    or postmortem text.
+    """
+    name = clean_inline(recipient_name, 80) or "there"
+    overdue = sum(1 for entry in entries if entry.overdue)
+    subject = (
+        f"EKIP: {overdue} overdue action item(s)"
+        if overdue
+        else f"EKIP: {len(entries)} action item(s) due soon"
+    )
+    rows = [
+        (
+            "Overdue" if entry.overdue else "Due soon",
+            entry.due_date.isoformat(),
+            clean_inline(entry.description, 200),
+            entry.link,
+        )
+        for entry in entries
+    ]
+    text = (
+        f"Hello {name},\n\nThese action items assigned to you need attention:\n\n"
+        + "\n".join(f"- {label} (due {due}): {desc}\n  {link}" for label, due, desc, link in rows)
+        + "\n\nUpdate their status in EKIP. You receive one reminder before each due date and "
+        "one after it passes.\n"
+    )
+    items = "".join(
+        f"<li style=\"margin:0 0 8px 0\"><strong>{escape(label)}</strong> (due {escape(due)}): "
+        f"<a href=\"{escape(link, quote=True)}\">{escape(desc)}</a></li>"
+        for label, due, desc, link in rows
+    )
+    html = (
+        f"<p>Hello {escape(name)},</p><p>These action items assigned to you need attention:</p>"
+        f"<ul>{items}</ul><p>Update their status in EKIP. You receive one reminder before each "
+        "due date and one after it passes.</p>"
     )
     return EmailMessage(to=to, subject=subject, text=text, html=html)
 

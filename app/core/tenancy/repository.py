@@ -20,10 +20,10 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import case, delete, func, select, text, update
+from sqlalchemy import and_, case, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database.models.ingestion_models import IngestionJob
+from app.database.models.ingestion_models import Document, IngestionJob
 from app.database.models.tenancy_models import (
     ConnectorConfig,
     ExternalIdentityMapping,
@@ -33,6 +33,7 @@ from app.database.models.tenancy_models import (
     Project,
     SSOConfiguration,
 )
+from app.shared.document_access import QUARANTINED
 
 # --- Organizations -----------------------------------------------------------
 
@@ -533,7 +534,11 @@ async def update_connector_config_sync_status(
     genuinely is `"disconnected"` again) still applies normally; it's a
     same-value no-op either way.
     """
-    row = await session.get(ConnectorConfig, connector_config_id)
+    # Locked and re-read: a disconnect committing between the check below and
+    # this write must not be overwritten.
+    row = await session.get(
+        ConnectorConfig, connector_config_id, with_for_update=True, populate_existing=True
+    )
     if row is None:
         return None
     if row.status == "disconnected" and status != "disconnected":
@@ -546,6 +551,54 @@ async def update_connector_config_sync_status(
     await session.flush()
     await session.refresh(row)
     return row
+
+
+async def quarantine_connector_documents(
+    session: AsyncSession, organization_id: uuid.UUID, connector_config_id: uuid.UUID
+) -> list[uuid.UUID]:
+    """Quarantine every document of one connector and return their ids: the rows
+    it owns, plus -- only when it is the organization's one connector of its
+    source -- legacy rows of that source with no recorded owner.
+    """
+    connector = await session.get(ConnectorConfig, connector_config_id)
+    if connector is None or connector.organization_id != organization_id:
+        return []
+    same_source = await session.execute(
+        select(func.count())
+        .select_from(ConnectorConfig)
+        .where(
+            ConnectorConfig.organization_id == organization_id,
+            ConnectorConfig.source == connector.source,
+        )
+    )
+    owned = Document.connector_config_id == connector_config_id
+    if same_source.scalar_one() == 1:
+        owned = or_(
+            owned,
+            and_(Document.connector_config_id.is_(None), Document.source == connector.source),
+        )
+    result = await session.execute(
+        update(Document)
+        .where(Document.organization_id == organization_id, owned)
+        .values(acl_permission_code=QUARANTINED, updated_at=Document.updated_at)
+        .returning(Document.id)
+        .execution_options(synchronize_session=False)
+    )
+    return list(result.scalars().all())
+
+
+async def has_connector_of_source(
+    session: AsyncSession, organization_id: uuid.UUID, source: str
+) -> bool:
+    """Whether the organization has ever registered this source, in any status."""
+    stmt = (
+        select(ConnectorConfig.id)
+        .where(
+            ConnectorConfig.organization_id == organization_id, ConnectorConfig.source == source
+        )
+        .limit(1)
+    )
+    return (await session.execute(stmt)).first() is not None
 
 
 async def patch_connector_config_ingestion_checkpoint(

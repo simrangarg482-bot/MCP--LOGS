@@ -47,6 +47,11 @@ export function Timeline({ entries }: { entries: TimelineEntry[] }) {
                     Suggested owner: <span className="font-medium text-ink">{entry.eventData.suggestedOwnerTeam}</span>
                   </p>
                 )}
+                {entry.eventData.restricted && (
+                  <p className="text-xs text-ink-subtle">
+                    Some evidence is not available to you, so the analysis based on it is hidden.
+                  </p>
+                )}
                 <p className="text-xs text-ink-subtle">See the "AI Investigation" tab for full detail.</p>
               </div>
             )}

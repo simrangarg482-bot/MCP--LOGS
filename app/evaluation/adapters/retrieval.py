@@ -26,8 +26,10 @@ from typing import Protocol, runtime_checkable
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.access import service as access_service
 from app.evaluation.schemas import EvaluationCase, normalize_text
-from app.retrieval.schemas import ScoredChunk, SearchFilters
+from app.retrieval.schemas import AccessGrant, ScoredChunk, SearchFilters
+from app.shared.config.settings import get_settings
 
 
 @runtime_checkable
@@ -134,8 +136,15 @@ class RealRetrievalAdapter:
     async def search(self, case: EvaluationCase, top_k: int) -> list[ScoredChunk]:
         from app.retrieval import service as retrieval_service
 
+        actor = case.identity.to_identity(case.organization_uuid)
+        scope = await access_service.readable_scope(self._session, actor)
         filters = SearchFilters(
             organization_id=case.organization_uuid,
+            grants=tuple(
+                AccessGrant(permission_code=code, project_ids=projects)
+                for code, projects in sorted(scope.items())
+            ),
+            enforcement=get_settings().retrieval_access_enforcement,
             permission_codes=case.identity.permissions,
         )
         return await retrieval_service.search(

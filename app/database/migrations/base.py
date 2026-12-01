@@ -40,6 +40,7 @@ from app.database.models import memory_models
 from app.database.models import graph_models  
 from app.database.models import storage_models  # noqa: F401
 from app.database.models import pattern_models 
+from app.database.models import prevention_models  # noqa: F401
 
 
 config = context.config

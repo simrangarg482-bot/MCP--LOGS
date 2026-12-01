@@ -21,7 +21,7 @@ async def list_postmortems_for_ingestion(
     organization_id: uuid.UUID,
     *,
     since: datetime | None,
-    offset: int,
+    after: tuple[datetime, uuid.UUID] | None = None,
     limit: int,
 ) -> list[Postmortem]:
     """It fetches approved or published postmortems for a specific organization, ordered 
@@ -35,10 +35,20 @@ async def list_postmortems_for_ingestion(
         organization_id,
         statuses=("approved", "published"),
         since=since,
-        offset=offset,
+        after=after,
         limit=limit,
     )
     return [Postmortem.model_validate(row) for row in rows]
+
+
+async def get_incident_project_ids(
+    session: AsyncSession, organization_id: uuid.UUID, incident_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, uuid.UUID]:
+    """`{incident_id: project_id}` for ingestion to attribute postmortem
+    documents to the right project. Same system-job exception as above.
+    """
+    rows = await repository.list_incident_project_ids(session, organization_id, incident_ids)
+    return {incident_id: project_id for incident_id, project_id in rows}
 
 
 async def list_incidents_for_ingestion(
@@ -46,10 +56,10 @@ async def list_incidents_for_ingestion(
     organization_id: uuid.UUID,
     *,
     since: datetime | None,
-    offset: int,
+    after: tuple[datetime, uuid.UUID] | None = None,
     limit: int,
-) -> list[tuple[Incident, str | None]]:
-    """Return `(incident, resolution_root_cause)` pairs for
+) -> list[tuple[Incident, str | None, datetime]]:
+    """Return `(incident, resolution_root_cause, last_modified)` triples for
     `organization_id`, oldest-last-modified-first, offset-paginated --
     backs `app.ingestion.connectors.incidents.IncidentsConnector`. See
     `repository.list_incidents_for_ingestion`'s own docstring for the
@@ -61,6 +71,8 @@ async def list_incidents_for_ingestion(
     per-request human identity.
     """
     rows = await repository.list_incidents_for_ingestion(
-        session, organization_id, since=since, offset=offset, limit=limit
+        session, organization_id, since=since, after=after, limit=limit
     )
-    return [(Incident.model_validate(row.Incident), row.root_cause) for row in rows]
+    return [
+        (Incident.model_validate(row.Incident), row.root_cause, row.last_modified) for row in rows
+    ]

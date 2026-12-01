@@ -15,6 +15,7 @@ import structlog
 from arq.worker import Retry
 
 from app.agents import service as agents_service
+from app.core.action_items import reminders as action_item_reminders
 from app.core.exceptions import OrganizationSuspendedError
 from app.core.proactive import service as proactive_service
 from app.core.tenancy import service as tenancy_service
@@ -204,3 +205,74 @@ async def scheduled_pattern_detection_scan(ctx: dict) -> None:
         await redis.enqueue_job("run_pattern_detection_task", str(organization.id))
 
     logger.info("pattern_detection_scan_scheduled", organization_count=len(organizations))
+
+
+async def run_action_item_reminder_task(ctx: dict, organization_id: str) -> None:
+    """Send one organization's due-soon/overdue action-item reminders
+    (Prevention Ledger). `core.action_items.reminders` opens its own short,
+    tenant-scoped transactions, because claims must be committed before any
+    email is sent. A failed delivery releases its claim, so a retry resends
+    only what was not delivered.
+    """
+    structlog.contextvars.clear_contextvars()
+    structlog.contextvars.bind_contextvars(
+        request_id=str(ctx.get("job_id", "")) or None,
+        organization_id=organization_id,
+    )
+    try:
+        try:
+            result = await action_item_reminders.run_reminders(
+                session_scope, uuid.UUID(organization_id)
+            )
+        except OrganizationSuspendedError:
+            logger.info(
+                "action_item_reminder_task_skipped_organization_suspended",
+                organization_id=organization_id,
+            )
+            return
+        except Exception as exc:
+            raise _reminder_retry(ctx, organization_id, type(exc).__name__) from exc
+        logger.info(
+            "action_item_reminder_task_completed",
+            organization_id=organization_id,
+            skipped_reason=result.skipped_reason,
+            emails_sent=result.emails_sent,
+            items_reminded=result.items_reminded,
+            emails_failed=result.emails_failed,
+            items_without_eligible_owner=result.items_without_eligible_owner,
+        )
+        if result.emails_failed:
+            raise _reminder_retry(ctx, organization_id, "email_delivery_failed")
+    finally:
+        structlog.contextvars.clear_contextvars()
+
+
+def _reminder_retry(ctx: dict, organization_id: str, reason: str) -> Retry:
+    attempt = ctx["job_try"]
+    defer_seconds = full_jitter_backoff_seconds(attempt, cap=_MAX_BACKOFF_SECONDS)
+    logger.warning(
+        "action_item_reminder_task_retry_scheduled",
+        organization_id=organization_id,
+        attempt=attempt,
+        defer_seconds=defer_seconds,
+        reason=reason,
+    )
+    return Retry(defer=defer_seconds)
+
+
+async def scheduled_action_item_reminder_scan(ctx: dict) -> None:
+    """Daily cron entry point: one reminder job per processable organization, or
+    nothing at all while reminders cannot be sent.
+    """
+    reason = action_item_reminders.reminders_disabled_reason()
+    if reason is not None:
+        logger.info("action_item_reminder_scan_skipped", reason=reason)
+        return
+    async with session_scope() as session:
+        organizations = await tenancy_service.list_processable_organizations(session)
+
+    redis = ctx["redis"]
+    for organization in organizations:
+        await redis.enqueue_job("run_action_item_reminder_task", str(organization.id))
+
+    logger.info("action_item_reminder_scan_scheduled", organization_count=len(organizations))

@@ -3,6 +3,7 @@ import { Boxes } from "lucide-react";
 import { cn } from "@/utils/cn";
 import { PRIMARY_NAV, SETTINGS_NAV, type NavItem } from "@/routes/nav";
 import { useAuth } from "@/context/AuthContext";
+import { hasPermissionAnywhere } from "@/utils/roles";
 
 interface SidebarProps {
   collapsed?: boolean;
@@ -11,7 +12,10 @@ interface SidebarProps {
 export function Sidebar({ collapsed }: SidebarProps) {
   const { user } = useAuth();
   const permissions = new Set(user?.permissions ?? []);
-  const visible = (item: NavItem) => !item.permission || permissions.has(item.permission);
+  const visible = (item: NavItem) =>
+    !item.permission ||
+    permissions.has(item.permission) ||
+    Boolean(item.anyProject && hasPermissionAnywhere(user, item.permission));
 
   return (
     <aside

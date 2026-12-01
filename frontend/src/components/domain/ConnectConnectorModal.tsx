@@ -222,7 +222,7 @@ export function ConnectConnectorModal({
       open={open}
       onClose={resetAndClose}
       title="Connect a source"
-      description="Credentials are envelope-encrypted at rest and never displayed again after saving."
+      description="Credentials are envelope-encrypted at rest and never displayed again after saving. A connector set up here covers the whole organization: its content is filed under the default project, so people restricted from that project will not see it once project access is enforced."
       className="max-w-xl"
     >
       <div className="mb-4">

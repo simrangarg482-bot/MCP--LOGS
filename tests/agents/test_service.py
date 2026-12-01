@@ -31,7 +31,7 @@ def _reviewer(organization_id: uuid.UUID) -> Identity:
         subject=str(uuid.uuid4()),
         organization_id=organization_id,
         user_id=uuid.uuid4(),
-        permissions=frozenset({"knowledge:review"}),
+        permissions=frozenset({"knowledge:review", "knowledge:read", "incident:read"}),
     )
 
 
@@ -433,6 +433,17 @@ async def test_detect_knowledge_gaps_marks_failed_and_reraises_on_error(monkeypa
     assert recorded["update"]["status"] == "failed"
 
 
+def _no_projects(monkeypatch) -> None:
+    async def fake_list_organization_project_ids(session, organization_id):
+        return []
+
+    monkeypatch.setattr(
+        agents_service.access_service.tenancy_service,
+        "list_organization_project_ids",
+        fake_list_organization_project_ids,
+    )
+
+
 @pytest.mark.asyncio
 async def test_list_gap_reports_requires_knowledge_review_permission() -> None:
     actor = Identity.for_agent("some_agent", uuid.uuid4())
@@ -466,6 +477,14 @@ async def test_list_gap_reports_returns_reports_for_reviewer(monkeypatch) -> Non
 
     monkeypatch.setattr(
         agents_service.knowledge_gap_repository, "list_open_gap_reports", fake_list_open_gap_reports
+    )
+    _no_projects(monkeypatch)
+
+    async def fake_is_document_readable(session, passed_actor, document_id):
+        return True
+
+    monkeypatch.setattr(
+        agents_service.knowledge_service, "is_document_readable", fake_is_document_readable
     )
 
     reports = await agents_service.list_gap_reports(None, actor)
@@ -501,6 +520,7 @@ async def test_dismiss_gap_report_denies_cross_organization(monkeypatch) -> None
         "update_gap_report_status",
         fake_update_gap_report_status,
     )
+    _no_projects(monkeypatch)
 
     with pytest.raises(NotFoundError):
         await agents_service.dismiss_gap_report(None, actor, uuid.uuid4())
@@ -545,6 +565,7 @@ async def test_dismiss_gap_report_dismisses_and_records_audit_event(monkeypatch)
         fake_update_gap_report_status,
     )
     monkeypatch.setattr(agents_service, "record_audit_event", fake_record_audit_event)
+    _no_projects(monkeypatch)
 
     report = await agents_service.dismiss_gap_report(None, actor, gap_report_id)
 

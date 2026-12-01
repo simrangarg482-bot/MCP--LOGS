@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,6 +24,8 @@ from app.core.incidents.schemas import (
     TimelineEntry,
 )
 from app.shared.schemas import ActorKind, Identity
+
+AFTER = (datetime(2026, 7, 2, tzinfo=timezone.utc), uuid.uuid4())
 
 
 def _postmortem_row(organization_id: uuid.UUID, **overrides: object) -> Postmortem:
@@ -49,11 +52,11 @@ async def test_list_postmortems_for_ingestion_passes_through_and_maps(monkeypatc
     row = _postmortem_row(organization_id)
     captured: dict[str, object] = {}
 
-    async def fake_repo(session, org_id, *, statuses, since, offset, limit):
+    async def fake_repo(session, org_id, *, statuses, since, after, limit):
         captured["organization_id"] = org_id
         captured["statuses"] = statuses
         captured["since"] = since
-        captured["offset"] = offset
+        captured["after"] = after
         captured["limit"] = limit
         return [row]
 
@@ -63,14 +66,14 @@ async def test_list_postmortems_for_ingestion_passes_through_and_maps(monkeypatc
 
     since = datetime(2026, 7, 1, tzinfo=timezone.utc)
     result = await incidents_service.list_postmortems_for_ingestion(
-        None, organization_id, since=since, offset=10, limit=25
+        None, organization_id, since=since, after=AFTER, limit=25
     )
 
     assert result == [row]
     assert captured["organization_id"] == organization_id
     assert captured["statuses"] == ("approved", "published")
     assert captured["since"] == since
-    assert captured["offset"] == 10
+    assert captured["after"] == AFTER
     assert captured["limit"] == 25
 
 
@@ -78,12 +81,12 @@ async def test_list_postmortems_for_ingestion_passes_through_and_maps(monkeypatc
 async def test_list_postmortems_for_ingestion_requires_no_actor(monkeypatch) -> None:
     """No `actor: Identity` parameter exists on this function at all -- this
     test exists mainly to pin that signature choice down: calling it with
-    only `(session, organization_id, since=, offset=, limit=)` must succeed,
+    only `(session, organization_id, since=, after=, limit=)` must succeed,
     unlike every actor-gated function in this module.
     """
     organization_id = uuid.uuid4()
 
-    async def fake_repo(session, org_id, *, statuses, since, offset, limit):
+    async def fake_repo(session, org_id, *, statuses, since, after, limit):
         return []
 
     monkeypatch.setattr(
@@ -91,7 +94,7 @@ async def test_list_postmortems_for_ingestion_requires_no_actor(monkeypatch) -> 
     )
 
     result = await incidents_service.list_postmortems_for_ingestion(
-        None, organization_id, since=None, offset=0, limit=50
+        None, organization_id, since=None, after=None, limit=50
     )
 
     assert result == []
@@ -171,25 +174,89 @@ async def test_get_postmortem_allows_draft_with_write_permission(monkeypatch) ->
     assert result.id == row.id
 
 
-@pytest.mark.asyncio
-async def test_get_postmortem_allows_approved_without_permission(monkeypatch) -> None:
-    """An already-reviewed postmortem (approved/published) is readable by
-    any org member, no permission check needed -- mirroring `core.knowledge.
-    service.get_document`'s published-vs-proposed gate.
-    """
-    organization_id = uuid.uuid4()
+def _patch_approved_postmortem(monkeypatch, organization_id: uuid.UUID, project_id: uuid.UUID):
     row = _postmortem_row(organization_id, status="approved")
-    actor = _member_no_permissions(organization_id)
 
     async def fake_get_postmortem_by_id(session, postmortem_id):
         return row
 
-    monkeypatch.setattr(
-        incidents_service.repository, "get_postmortem_by_id", fake_get_postmortem_by_id
+    async def fake_get_postmortem_by_incident_id(session, incident_id):
+        return row
+
+    async def fake_get_incident_by_id(session, incident_id):
+        return _FakeIncidentRow(project_id, organization_id=organization_id)
+
+    for name, fake in (
+        ("get_postmortem_by_id", fake_get_postmortem_by_id),
+        ("get_postmortem_by_incident_id", fake_get_postmortem_by_incident_id),
+        ("get_incident_by_id", fake_get_incident_by_id),
+    ):
+        monkeypatch.setattr(incidents_service.repository, name, fake)
+    return row
+
+
+def _member(organization_id: uuid.UUID, **kwargs: object) -> Identity:
+    return Identity(
+        kind=ActorKind.USER,
+        subject=str(uuid.uuid4()),
+        organization_id=organization_id,
+        user_id=uuid.uuid4(),
+        **kwargs,
     )
 
-    result = await incidents_service.get_postmortem(None, actor, organization_id, row.id)
-    assert result.id == row.id
+
+async def _read_both_ways(actor: Identity, organization_id: uuid.UUID, row):
+    by_id = await incidents_service.get_postmortem(None, actor, organization_id, row.id)
+    by_incident = await incidents_service.get_postmortem_by_incident(
+        None, actor, organization_id, row.incident_id
+    )
+    return by_id, by_incident
+
+
+@pytest.mark.asyncio
+async def test_approved_postmortem_is_not_readable_by_any_org_member(monkeypatch) -> None:
+    """Belonging to the organization is not enough: an approved postmortem
+    carries its incident's root cause and action items.
+    """
+    organization_id = uuid.uuid4()
+    row = _patch_approved_postmortem(monkeypatch, organization_id, uuid.uuid4())
+    actor = _member_no_permissions(organization_id)
+
+    with pytest.raises(PermissionDeniedError):
+        await incidents_service.get_postmortem(None, actor, organization_id, row.id)
+    with pytest.raises(PermissionDeniedError):
+        await incidents_service.get_postmortem_by_incident(
+            None, actor, organization_id, row.incident_id
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["incident:read", "postmortem:write", "postmortem:approve"])
+async def test_approved_postmortem_is_readable_with_a_project_relevant_permission(
+    monkeypatch, code
+) -> None:
+    organization_id = uuid.uuid4()
+    row = _patch_approved_postmortem(monkeypatch, organization_id, uuid.uuid4())
+    actor = _member(organization_id, permissions=frozenset({code}))
+
+    by_id, by_incident = await _read_both_ways(actor, organization_id, row)
+
+    assert by_id.id == by_incident.id == row.id
+
+
+@pytest.mark.asyncio
+async def test_a_restrictive_project_override_hides_an_approved_postmortem(monkeypatch) -> None:
+    organization_id = uuid.uuid4()
+    project_id = uuid.uuid4()
+    row = _patch_approved_postmortem(monkeypatch, organization_id, project_id)
+    actor = _member(
+        organization_id,
+        permissions=frozenset({"incident:read"}),
+        project_permissions={project_id: frozenset({"observability:read"})},
+    )
+
+    with pytest.raises(PermissionDeniedError):
+        await incidents_service.get_postmortem(None, actor, organization_id, row.id)
 
 
 @pytest.mark.asyncio
@@ -248,32 +315,6 @@ async def test_get_postmortem_by_incident_denies_draft_without_permission(monkey
 
     with pytest.raises(PermissionDeniedError):
         await incidents_service.get_postmortem_by_incident(None, actor, organization_id, incident_id)
-
-
-@pytest.mark.asyncio
-async def test_get_postmortem_by_incident_allows_approved_without_permission(monkeypatch) -> None:
-    organization_id = uuid.uuid4()
-    incident_id = uuid.uuid4()
-    row = _postmortem_row(organization_id, status="approved", incident_id=incident_id)
-    actor = _member_no_permissions(organization_id)
-
-    async def fake_get_incident_by_id(session, inc_id):
-        return _FakeIncidentRow(uuid.uuid4(), organization_id=organization_id)
-
-    async def fake_get_postmortem_by_incident_id(session, inc_id):
-        return row
-
-    monkeypatch.setattr(
-        incidents_service.repository, "get_incident_by_id", fake_get_incident_by_id
-    )
-    monkeypatch.setattr(
-        incidents_service.repository,
-        "get_postmortem_by_incident_id",
-        fake_get_postmortem_by_incident_id,
-    )
-
-    result = await incidents_service.get_postmortem_by_incident(None, actor, organization_id, incident_id)
-    assert result.id == row.id
 
 
 # --- Phase 4.7.2: incident:read authorization -------------------------------
@@ -430,10 +471,16 @@ async def test_list_incidents_denies_org_member_without_incident_read(monkeypatc
     organization_id = uuid.uuid4()
     actor = _member_no_permissions(organization_id)
 
-    async def fake_list_incidents(session, org_id, query):
-        return [_incident_row(organization_id)]
+    async def fake_list_incidents(session, org_id, query, *, project_ids):
+        raise AssertionError("must be refused before reading incidents")
+
+    async def fake_list_projects(session, org_id):
+        return [SimpleNamespace(id=uuid.uuid4())]
 
     monkeypatch.setattr(incidents_service.repository, "list_incidents", fake_list_incidents)
+    monkeypatch.setattr(
+        incidents_service.tenancy_service.repository, "list_projects", fake_list_projects
+    )
 
     with pytest.raises(PermissionDeniedError):
         await incidents_service.list_incidents(None, actor, organization_id, IncidentFilter())
@@ -455,13 +502,53 @@ async def test_list_incidents_allows_with_org_level_incident_read(monkeypatch) -
         permissions=frozenset({"incident:read"}),
     )
 
-    async def fake_list_incidents(session, org_id, query):
+    async def fake_list_incidents(session, org_id, query, *, project_ids):
+        assert list(project_ids) == [row.project_id]
         return [row]
 
+    async def fake_list_projects(session, org_id):
+        return [SimpleNamespace(id=row.project_id)]
+
     monkeypatch.setattr(incidents_service.repository, "list_incidents", fake_list_incidents)
+    monkeypatch.setattr(
+        incidents_service.tenancy_service.repository, "list_projects", fake_list_projects
+    )
 
     result = await incidents_service.list_incidents(None, actor, organization_id, IncidentFilter())
     assert [r.id for r in result] == [row.id]
+
+
+@pytest.mark.asyncio
+async def test_list_incidents_excludes_projects_whose_override_denies_incident_read(
+    monkeypatch,
+) -> None:
+    organization_id = uuid.uuid4()
+    denied, allowed = uuid.uuid4(), uuid.uuid4()
+    actor = _member(
+        organization_id,
+        permissions=frozenset({"incident:read"}),
+        project_permissions={
+            denied: frozenset({"observability:read"}),
+            allowed: frozenset({"incident:read"}),
+        },
+    )
+    captured: dict[str, object] = {}
+
+    async def fake_list_incidents(session, org_id, query, *, project_ids):
+        captured["included"] = list(project_ids)
+        return []
+
+    async def fake_list_projects(session, org_id):
+        return [SimpleNamespace(id=denied), SimpleNamespace(id=allowed)]
+
+    monkeypatch.setattr(incidents_service.repository, "list_incidents", fake_list_incidents)
+    monkeypatch.setattr(
+        incidents_service.tenancy_service.repository, "list_projects", fake_list_projects
+    )
+
+    await incidents_service.list_incidents(None, actor, organization_id, IncidentFilter())
+
+    assert captured["included"] == [allowed]
 
 
 @pytest.mark.asyncio

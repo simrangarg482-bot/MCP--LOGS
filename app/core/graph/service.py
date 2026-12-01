@@ -68,7 +68,9 @@ from app.core.graph.schemas import (
     GraphRelationship,
     RelationshipCreate,
 )
+from app.core.incidents import access as incident_access
 from app.core.incidents import repository as incidents_repository
+from app.core.knowledge import access as document_access
 from app.core.knowledge import repository as knowledge_repository
 from app.core.tenancy import repository as tenancy_repository
 from app.core.users.service import require_project_permission
@@ -81,9 +83,6 @@ logger = get_logger(__name__)
 
 _INCIDENT_READ_PERMISSION = "incident:read"
 _INCIDENT_WRITE_PERMISSION = "incident:write"
-_POSTMORTEM_WRITE_PERMISSION = "postmortem:write"
-_POSTMORTEM_APPROVE_PERMISSION = "postmortem:approve"
-_REVIEW_PERMISSION = "knowledge:review"
 
 # Must match `core.knowledge.service._SOURCE_INCIDENT_METADATA_KEY` exactly
 # -- not imported (that name is module-private), the same "duplicated
@@ -122,14 +121,11 @@ async def _resolve_postmortem(
     row = await incidents_repository.get_postmortem_by_id(session, entity_id)
     if row is None or row.organization_id != actor.organization_id:
         return None
-    if row.status not in ("approved", "published"):
-        incident = await incidents_repository.get_incident_by_id(session, row.incident_id)
-        project_id = incident.project_id if incident is not None else None
-        if not (
-            actor.has_permission(_POSTMORTEM_WRITE_PERMISSION, project_id=project_id)
-            or actor.has_permission(_POSTMORTEM_APPROVE_PERMISSION, project_id=project_id)
-        ):
-            return None
+    incident = await incidents_repository.get_incident_by_id(session, row.incident_id)
+    if incident is None or not incident_access.can_read_postmortem(
+        actor, row.status, incident.project_id
+    ):
+        return None
     return EntityRef(entity_type="postmortem", entity_id=row.id, label=None)
 
 
@@ -137,11 +133,7 @@ async def _resolve_document(
     session: AsyncSession, actor: Identity, entity_id: uuid.UUID
 ) -> EntityRef | None:
     row = await knowledge_repository.get_document_by_id(session, entity_id)
-    if row is None or row.organization_id != actor.organization_id or row.deleted_at is not None:
-        return None
-    if row.status != "published" and not actor.has_permission(
-        _REVIEW_PERMISSION, project_id=row.project_id
-    ):
+    if not await document_access.can_read_document(session, actor, row):
         return None
     return EntityRef(entity_type="document", entity_id=row.id, label=row.title)
 

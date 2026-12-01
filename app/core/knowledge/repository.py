@@ -13,10 +13,18 @@ import uuid
 from collections.abc import Sequence
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.database.models.ingestion_models import Document, DocumentMetadata
+from app.database.models.retrieval_models import (
+    CodeChunk,
+    ConversationChunk,
+    DocumentationChunk,
+    IncidentChunk,
+)
+from app.shared.document_access import QUARANTINED
 
 
 async def insert_document(
@@ -59,6 +67,49 @@ async def insert_metadata(
 async def get_document_by_id(session: AsyncSession, document_id: uuid.UUID) -> Document | None:
     """Fetch a single document by primary key, or None if absent."""
     return await session.get(Document, document_id)
+
+
+async def get_current_version(
+    session: AsyncSession, organization_id: uuid.UUID, source: str, external_id: str
+) -> Document | None:
+    """The version of a logical document that is current now, if there is one."""
+    stmt = (
+        select(Document)
+        .where(
+            Document.organization_id == organization_id,
+            Document.source == source,
+            Document.external_id == external_id,
+            Document.deleted_at.is_(None),
+            Document.superseded_at.is_(None),
+        )
+        .order_by(Document.version.desc())
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def find_documents_by_reference(
+    session: AsyncSession, organization_id: uuid.UUID, reference: str
+) -> Sequence[Document]:
+    """The documents a saved evidence reference names: `chunk:<id>`, or the
+    source URL. Older versions are included; the caller resolves them.
+    """
+    if reference.startswith("chunk:"):
+        try:
+            chunk_id = uuid.UUID(reference.removeprefix("chunk:"))
+        except ValueError:
+            return []
+        owners = union_all(
+            *(
+                select(model.document_id).where(model.id == chunk_id)
+                for model in (DocumentationChunk, CodeChunk, ConversationChunk, IncidentChunk)
+            )
+        ).subquery()
+        condition = Document.id.in_(select(owners.c.document_id))
+    else:
+        condition = Document.source_url == reference
+    stmt = select(Document).where(Document.organization_id == organization_id, condition)
+    return (await session.execute(stmt)).scalars().all()
 
 
 async def get_metadata_value(
@@ -111,6 +162,7 @@ async def list_proposed_documents(
     *,
     limit: int = 50,
     offset: int = 0,
+    readable: ColumnElement[bool],
 ) -> Sequence[Document]:
     """It gets all documents that are waiting for review in an organization, showing the 
     newest first. It only includes documents manually suggested by a person or AI, and 
@@ -129,6 +181,7 @@ async def list_proposed_documents(
         .limit(limit)
         .offset(offset)
     )
+    stmt = stmt.where(readable)
     result = await session.execute(stmt)
     return result.scalars().all()
 
@@ -141,6 +194,7 @@ async def list_published_documents(
     updated_since: datetime | None = None,
     limit: int = 50,
     offset: int = 0,
+    readable: ColumnElement[bool],
 ) -> Sequence[Document]:
     """Return a page of non-deleted, published documents for
     `organization_id`, newest-updated first (`GET /knowledge` -- "browse
@@ -164,6 +218,7 @@ async def list_published_documents(
         .where(
             Document.organization_id == organization_id,
             Document.status == "published",
+            Document.acl_permission_code.is_distinct_from(QUARANTINED),
             Document.deleted_at.is_(None),
             # Current versions only: a re-synced connector document used to
             # appear once per historical version. Old rows are kept (their
@@ -177,8 +232,24 @@ async def list_published_documents(
     if updated_since is not None:
         stmt = stmt.where(Document.updated_at >= updated_since)
     stmt = stmt.limit(limit).offset(offset)
+    stmt = stmt.where(readable)
     result = await session.execute(stmt)
     return result.scalars().all()
+
+
+async def set_document_access(
+    session: AsyncSession,
+    document_id: uuid.UUID,
+    *,
+    project_id: uuid.UUID,
+    acl_permission_code: str,
+) -> None:
+    """Stamp which project a document belongs to and what reading it requires."""
+    row = await session.get(Document, document_id)
+    if row is not None:
+        row.project_id = project_id
+        row.acl_permission_code = acl_permission_code
+        await session.flush()
 
 
 async def update_document_status(

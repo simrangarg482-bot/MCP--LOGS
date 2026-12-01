@@ -7,6 +7,8 @@ const SETTINGS_TABS = [
   { label: "Organization", path: "/settings/organization" },
   { label: "Project", path: "/settings/project" },
   { label: "Users", path: "/settings/users" },
+  // `core.users.project_access_service` gates every operation on `tenancy:manage`.
+  { label: "Project Access", path: "/settings/project-access", permission: "tenancy:manage" },
   { label: "SSO", path: "/settings/sso" },
   // SCIM provisioning (offboarding from Entra ID / Okta): every endpoint behind it needs `tenancy:manage`.
   { label: "Provisioning", path: "/settings/provisioning", permission: "tenancy:manage" },

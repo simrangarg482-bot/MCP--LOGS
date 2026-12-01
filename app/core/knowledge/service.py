@@ -1,10 +1,9 @@
 """This module defines the document proposal and review system for EKIP. Agents can use 
 `propose_document` to suggest runbook or knowledge-document updates, which remain pending 
-until a human reviews them. Humans use `publish_document` to approve and publish 
+until a human reviews them (proposing requires `knowledge:read` on the project). Humans use `publish_document` to approve and publish 
 proposals or `reject_document` to reject them, while `list_proposed_documents` retrieves 
-pending proposals. Proposing a document does not require special permission because it is
-reversible and awaits review, but the review-related operations require `knowledge:review` 
-permission. All operations must respect tenant isolation, ensuring users can access only 
+pending proposals. Proposing is reversible and awaits review; the review-related 
+operations require `knowledge:review` permission. All operations must respect tenant isolation, ensuring users can access only 
 documents belonging to their organization. This interface supports the MCP tool, the 
 `document://` resource, REST endpoints, and the future Knowledge Gap Agent.
 """
@@ -18,7 +17,14 @@ from datetime import UTC, datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit.service import record_audit_event
-from app.core.exceptions import ConflictError, NotFoundError, PermissionDeniedError
+from app.core.exceptions import (
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+    ValidationError,
+)
+from app.core.incidents import reads as incident_reads
+from app.core.knowledge import access as document_access
 from app.core.knowledge import repository
 from app.core.knowledge.schemas import Document, DocumentProposalCreate, DocumentUpdate
 from app.core.tenancy import service as tenancy_service
@@ -27,11 +33,13 @@ from app.database.models.ingestion_models import Document as DocumentRow
 from app.retrieval import service as retrieval_service
 from app.retrieval.schemas import UpsertChunk
 from app.shared.config.logging import get_logger
+from app.shared.document_access import QUARANTINED, required_permission
 from app.shared.schemas import Identity
 
 logger = get_logger(__name__)
 
 _REVIEW_PERMISSION = "knowledge:review"
+_READ_PERMISSION = "knowledge:read"
 _CONTENT_METADATA_KEY = "content"
 _SOURCE_INCIDENT_METADATA_KEY = "source_incident_id"
 
@@ -66,13 +74,60 @@ async def _get_owned_document(
     not as a still-visible-but-rejected row.
     """
     row = await repository.get_document_by_id(session, document_id)
-    if row is None or row.organization_id != organization_id or row.deleted_at is not None:
+    if (
+        row is None
+        or row.organization_id != organization_id
+        or row.deleted_at is not None
+        or row.acl_permission_code == QUARANTINED
+    ):
         raise NotFoundError(
             "Document not found.",
             error_code="document.not_found",
             detail={"document_id": str(document_id)},
         )
     return row
+
+
+def _document_not_found(document_id: uuid.UUID) -> NotFoundError:
+    return NotFoundError(
+        "Document not found.",
+        error_code="document.not_found",
+        detail={"document_id": str(document_id)},
+    )
+
+
+async def _require_review(session: AsyncSession, actor: Identity, row: DocumentRow) -> None:
+    """`knowledge:review` on the document's project. Someone who lacks it is told
+    "forbidden" only about a document they can already read; otherwise "not
+    found", so the answer never confirms that a document exists.
+    """
+    if actor.has_permission(_REVIEW_PERMISSION, project_id=row.project_id):
+        return
+    if await document_access.can_read_document(session, actor, row):
+        require_project_permission(actor, row.project_id, _REVIEW_PERMISSION)
+    raise _document_not_found(row.id)
+
+
+async def _linked_incident_state(
+    session: AsyncSession, actor: Identity, row: DocumentRow
+) -> str:
+    """`"none"`, `"readable"`, `"unreadable"` or `"missing"` for the incident a
+    proposal is written about.
+    """
+    linked = await repository.get_metadata_value(session, row.id, _SOURCE_INCIDENT_METADATA_KEY)
+    if linked is None:
+        return "none"
+    try:
+        incident_id = uuid.UUID(linked)
+    except ValueError:
+        return "missing"
+    projects = await incident_reads.get_incident_project_ids(
+        session, actor.organization_id, [incident_id]
+    )
+    if incident_id not in projects:
+        return "missing"
+    permitted = actor.has_permission("incident:read", project_id=projects[incident_id])
+    return "readable" if permitted else "unreadable"
 
 
 async def _to_schema(session: AsyncSession, row: DocumentRow) -> Document:
@@ -137,13 +192,36 @@ async def propose_document(
 ) -> Document:
     """Create a new proposed document (`status="proposed"`), awaiting human
     review via `publish_document`/`reject_document`.
+
+    Requires `knowledge:read` on the proposal's project.
+
+    A `project_id` must be one of the organization's projects. A
+    `source_incident_id` must name an incident the actor can read; the proposal
+    then belongs to that incident's project, because it is expected to quote it.
     """
     _ensure_same_organization(actor, organization_id)
 
     project_id = data.project_id
+    if project_id is not None:
+        await tenancy_service.require_project_in_organization(session, organization_id, project_id)
+    if data.source_incident_id is not None:
+        # Deferred: core.incidents reaches agents/, which imports this module.
+        from app.core.incidents import service as incidents_service
+
+        incident = await incidents_service.get_incident(
+            session, actor, organization_id, data.source_incident_id
+        )
+        if project_id is not None and project_id != incident.project_id:
+            raise ValidationError(
+                "A document about an incident belongs to that incident's project.",
+                error_code="document.project_mismatch",
+                detail={"project_id": str(project_id)},
+            )
+        project_id = incident.project_id
     if project_id is None:
         default_project = await tenancy_service.get_default_project(session, actor, organization_id)
         project_id = default_project.id
+    require_project_permission(actor, project_id, _READ_PERMISSION)
 
     content_hash = hashlib.sha256(data.content.encode("utf-8")).hexdigest()
     row = await repository.insert_document(
@@ -171,38 +249,63 @@ async def propose_document(
         action="document.propose",
         resource_type="document",
         resource_id=row.id,
-        metadata={"title": data.title},
+        # No title: the audit log is read organization-wide.
+        metadata={"project_id": str(project_id)},
     )
     logger.info("document_proposed", document_id=str(row.id), organization_id=str(organization_id))
     return await _to_schema(session, row)
 
 
+async def _publication_access(
+    session: AsyncSession, organization_id: uuid.UUID, row: DocumentRow
+) -> tuple[uuid.UUID, str]:
+    """`(project, permission)` a document being published gets. One written about
+    an incident follows that incident's current project; if the incident cannot
+    be found, it cannot be published.
+    """
+    linked = await repository.get_metadata_value(session, row.id, _SOURCE_INCIDENT_METADATA_KEY)
+    if linked is None:
+        return row.project_id, required_permission(row.source)
+    try:
+        incident_id = uuid.UUID(linked)
+    except ValueError:
+        incident_id = None
+    projects = (
+        await incident_reads.get_incident_project_ids(session, organization_id, [incident_id])
+        if incident_id is not None
+        else {}
+    )
+    if incident_id not in projects:
+        raise ConflictError(
+            "The incident this document is about no longer exists, so it cannot be published.",
+            error_code="document.source_incident_missing",
+            detail={"document_id": str(row.id)},
+        )
+    return projects[incident_id], required_permission(row.source, linked_to_incident=True)
+
+
 async def get_document(
     session: AsyncSession, actor: Identity, organization_id: uuid.UUID, document_id: uuid.UUID
 ) -> Document:
-    """Fetch one document. Published documents are readable by anyone in
-    the organization; a still-proposed one requires `knowledge:review`
-    (API_DESIGN.md section 3's `document://` resource docstring: "published
-    documents only, unless the requesting identity has knowledge:review").
+    """Fetch one document the actor may read (`core.knowledge.access`).
 
-    The permission check is project-scoped (`row.project_id`): a caller
-    holding `knowledge:review` only on this document's project, but not at
-    the organization level, may still view it. `Identity.has_permission`'s
-    own semantics mean this changes nothing for callers with no per-project
-    override -- they still fall back to the org-level check exactly as
-    before.
+    Anything else -- unknown, another organization's, hidden, or not permitted --
+    is the same `NotFoundError`, so the answer never confirms that a document
+    exists.
     """
     _ensure_same_organization(actor, organization_id)
     row = await _get_owned_document(session, organization_id, document_id)
-    if row.status != "published" and not actor.has_permission(
-        _REVIEW_PERMISSION, project_id=row.project_id
-    ):
-        raise PermissionDeniedError(
-            "This document has not been published yet.",
-            error_code="document.not_published",
-            detail={"document_id": str(document_id)},
-        )
+    if not await document_access.can_read_document(session, actor, row):
+        raise _document_not_found(document_id)
     return await _to_schema(session, row)
+
+
+async def is_document_readable(
+    session: AsyncSession, actor: Identity, document_id: uuid.UUID
+) -> bool:
+    """For callers that hold a document id and must decide whether to show it."""
+    row = await repository.get_document_by_id(session, document_id)
+    return await document_access.can_read_document(session, actor, row)
 
 
 async def list_proposed_documents(
@@ -213,14 +316,20 @@ async def list_proposed_documents(
     limit: int = 50,
     offset: int = 0,
 ) -> list[Document]:
-    """List every proposed document awaiting review (API_DESIGN.md:
-    `GET /knowledge/proposed`).
+    """Proposals awaiting review that the actor may review (API_DESIGN.md:
+    `GET /knowledge/proposed`): `knowledge:review` on each one's project,
+    applied in the query. Someone who holds it nowhere is refused.
     """
     _ensure_same_organization(actor, organization_id)
-    require_permission(actor, _REVIEW_PERMISSION)
+    if not any(_REVIEW_PERMISSION in codes for codes in actor.project_permissions.values()):
+        require_permission(actor, _REVIEW_PERMISSION)
 
     rows = await repository.list_proposed_documents(
-        session, organization_id, limit=limit, offset=offset
+        session,
+        organization_id,
+        limit=limit,
+        offset=offset,
+        readable=document_access.proposals_clause(actor),
     )
     return await _to_schemas_bulk(session, list(rows))
 
@@ -235,15 +344,9 @@ async def list_published_documents(
     limit: int = 50,
     offset: int = 0,
 ) -> list[Document]:
-    """List a page of published documents for browsing (`GET /knowledge`)
-    -- "browse ingested GitHub/Slack data". No `knowledge:review` gate,
-    unlike `list_proposed_documents`: matches `get_document`'s existing rule
-    that a published document is readable by anyone in the organization, so
-    this is a plain org-scoped read, not a review-queue action.
-
-    `limit`/`offset`: threaded straight through to
-    `repository.list_published_documents` -- see that function's own
-    docstring for why this became necessary.
+    """List a page of published documents for browsing (`GET /knowledge`):
+    those the actor may read, restricted inside the query so pages stay full and
+    their size reveals nothing.
     """
     _ensure_same_organization(actor, organization_id)
 
@@ -254,6 +357,7 @@ async def list_published_documents(
         updated_since=updated_since,
         limit=limit,
         offset=offset,
+        readable=document_access.published_documents_clause(actor),
     )
     return await _to_schemas_bulk(session, list(rows))
 
@@ -289,7 +393,10 @@ async def publish_document(
     """
     _ensure_same_organization(actor, organization_id)
     row = await _get_owned_document(session, organization_id, document_id)
-    require_project_permission(actor, row.project_id, _REVIEW_PERMISSION)
+    await _require_review(session, actor, row)
+    linked = await _linked_incident_state(session, actor, row)
+    if linked == "unreadable":
+        raise _document_not_found(document_id)
 
     if row.status != "proposed":
         raise ConflictError(
@@ -299,6 +406,12 @@ async def publish_document(
         )
 
     content = await repository.get_metadata_value(session, row.id, _CONTENT_METADATA_KEY)
+    project_id, acl_code = await _publication_access(session, organization_id, row)
+    if project_id != row.project_id:
+        require_project_permission(actor, project_id, _REVIEW_PERMISSION)
+    await repository.set_document_access(
+        session, document_id, project_id=project_id, acl_permission_code=acl_code
+    )
     updated = await repository.update_document_status(session, document_id, status="published")
     if updated is None:
         raise RuntimeError("Document disappeared mid-update.")  # unreachable: fetched above
@@ -307,12 +420,13 @@ async def publish_document(
         chunk = UpsertChunk(
             document_id=row.id,
             organization_id=organization_id,
-            project_id=row.project_id,
+            project_id=project_id,
             collection="documentation",
             chunk_index=0,
             content=content,
             source_offset_start=0,
             source_offset_end=len(content),
+            acl_permission_code=acl_code,
         )
         await retrieval_service.upsert(session, [chunk])
 
@@ -360,7 +474,10 @@ async def update_document(
     """
     _ensure_same_organization(actor, organization_id)
     row = await _get_owned_document(session, organization_id, document_id)
-    require_project_permission(actor, row.project_id, _REVIEW_PERMISSION)
+    await _require_review(session, actor, row)
+    linked = await _linked_incident_state(session, actor, row)
+    if linked in ("unreadable", "missing"):
+        raise _document_not_found(document_id)
 
     if row.status != "proposed":
         raise ConflictError(
@@ -415,7 +532,10 @@ async def reject_document(
     """
     _ensure_same_organization(actor, organization_id)
     row = await _get_owned_document(session, organization_id, document_id)
-    require_project_permission(actor, row.project_id, _REVIEW_PERMISSION)
+    await _require_review(session, actor, row)
+    linked = await _linked_incident_state(session, actor, row)
+    if linked == "unreadable":
+        raise _document_not_found(document_id)
 
     if row.status != "proposed":
         raise ConflictError(
@@ -492,7 +612,11 @@ async def reject_document(
         graph_edges_removed=removed_edges,
         proactive_findings_updated=findings_updated,
     )
-    return await _to_schema(session, updated)
+    result = await _to_schema(session, updated)
+    if linked == "missing":
+        # About an incident that cannot be checked: removed, but not echoed back.
+        return result.model_copy(update={"content": None, "title": None})
+    return result
 
 
 async def _purge_document_chunks(session: AsyncSession, document_id: uuid.UUID) -> list[str]:

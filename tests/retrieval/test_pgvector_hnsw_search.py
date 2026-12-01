@@ -27,7 +27,7 @@ _Q = [0.1] * 384
 def _filters(**kwargs) -> SearchFilters:
     base = {"organization_id": uuid.uuid4(), "permission_codes": frozenset({"docs:restricted"})}
     base.update(kwargs)
-    return SearchFilters(**base)
+    return SearchFilters(**{"grants": (), "enforcement": "off", **base})
 
 
 def _sql(stmt) -> str:

@@ -254,7 +254,7 @@ async def _trace_pipeline(question: str, organization_id: uuid.UUID) -> dict:
         rewritten = await rewrite_query(
             session, query=question, incident_id=None, actor=actor, llm=llm, retry_count={}
         )
-        filters = SearchFilters(
+        filters = SearchFilters(grants=(), enforcement="off", 
             organization_id=organization_id, permission_codes=frozenset()
         )
         candidates = await retrieval_service.search(session, rewritten, filters, _SEARCH_LIMIT)

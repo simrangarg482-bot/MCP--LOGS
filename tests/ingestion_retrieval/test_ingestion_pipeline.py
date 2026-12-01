@@ -132,7 +132,7 @@ async def _run_job_and_count(connector_config_id: uuid.UUID, organization_id: uu
         retrievable = await retrieval_service.search(
             session,
             query="test",
-            filters=SearchFilters(organization_id=organization_id),
+            filters=SearchFilters(grants=(), enforcement="off", organization_id=organization_id),
             top_k=3,
         )
 

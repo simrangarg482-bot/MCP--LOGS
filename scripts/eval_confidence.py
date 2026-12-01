@@ -140,7 +140,7 @@ from app.database.models.ingestion_models import Document  # noqa: E402
 from app.database.models.tenancy_models import Organization  # noqa: E402
 from app.database.session import session_scope, set_tenant_context  # noqa: E402
 from app.retrieval import service as retrieval_service  # noqa: E402
-from app.retrieval.schemas import SearchFilters  # noqa: E402
+from app.agents.access import all_projects_filters  # noqa: E402
 from app.shared.config.settings import get_settings  # noqa: E402
 from app.shared.schemas import Identity  # noqa: E402
 
@@ -327,7 +327,7 @@ async def _run_grounding_trace(entry: dict, organization_id: uuid.UUID, llm) -> 
             rewritten = await rewrite_query(
                 session, query=entry["question"], incident_id=None, actor=actor, llm=llm, retry_count={}
             )
-            filters = SearchFilters(organization_id=organization_id, permission_codes=frozenset())
+            filters = await all_projects_filters(session, organization_id)
             candidates = await retrieval_service.search(
                 session, rewritten, filters, _TRACE_CANDIDATE_POOL_SIZE
             )

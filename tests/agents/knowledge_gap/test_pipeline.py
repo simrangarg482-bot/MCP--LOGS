@@ -12,6 +12,7 @@ from datetime import timedelta
 import pytest
 
 from app.agents.knowledge_gap import pipeline as pipeline_module
+from app.retrieval.schemas import SearchFilters
 
 
 class _FakeExecution:
@@ -115,6 +116,11 @@ def _patch_common(
     )
     monkeypatch.setattr(pipeline_module.embedding, "embed_texts", fake_embed_texts)
     monkeypatch.setattr(pipeline_module.retrieval_service, "search", fake_search)
+
+    async def fake_all_projects_filters(session, organization_id):
+        return SearchFilters(organization_id=organization_id, grants=(), enforcement="off")
+
+    monkeypatch.setattr(pipeline_module, "all_projects_filters", fake_all_projects_filters)
 
     return inserted, updated
 

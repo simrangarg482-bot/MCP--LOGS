@@ -68,8 +68,11 @@ jobs:
       REDIS_URL: redis://127.0.0.1:6379/0
       JWT_SECRET_KEY: ci-only-placeholder-jwt-secret-not-a-real-secret
       OPENAI_API_KEY: sk-ci-placeholder-not-a-real-key
-      CONNECTOR_SECRET_MASTER_KEY: 00112233445566778899aabbccddeeff00112233445566778899aabbccddee
+      CONNECTOR_SECRET_MASTER_KEY: 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
       ENVIRONMENT: test
+      # Every test run in this job must actually run: a PostgreSQL test that
+      # skips because its settings are missing fails the gate (tests/conftest.py).
+      EKIP_FAIL_ON_SKIP: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -91,6 +94,15 @@ jobs:
         # all) -- see that script's own docstring for the full contract.
         run: uv run python scripts/verify_rls_isolation.py
 
+      - name: Role management tests (real Postgres, ekip_app)
+        # Organization-scoped custom roles, the foreign-role triggers and the
+        # last-administrator guard, which project access is built on. Needs the
+        # freshly migrated database, so it runs before the other test steps.
+        env:
+          EKIP_TEST_POSTGRES_URL: postgresql+asyncpg://ekip:ekip_ci_only@127.0.0.1:5432/ekip_rls_ci?sslmode=disable
+          EKIP_TEST_APP_URL: postgresql+asyncpg://ekip_app:ci-only-placeholder-ekip-app-password-not-a-real-secret@127.0.0.1:5432/ekip_rls_ci?sslmode=disable
+        run: uv run pytest tests/core/users/test_role_management_postgres.py -v -rs
+
       - name: Email-verification security tests (real Postgres, ekip_app)
         # Single-use token consumption, concurrency, the unauthenticated
         # invitation path (SECURITY DEFINER resolver) and RLS/grant
@@ -103,6 +115,25 @@ jobs:
           EKIP_TEST_APP_URL: postgresql+asyncpg://ekip_app:ci-only-placeholder-ekip-app-password-not-a-real-secret@127.0.0.1:5432/ekip_rls_ci?sslmode=disable
         run: uv run pytest tests/core/auth/test_email_verification_postgres.py -q
 
+      - name: Action-item ledger security tests (real Postgres, ekip_app)
+        # Prevention Ledger: migration and backfill, forced RLS, composite
+        # tenant/project foreign keys, append-only history, project-level
+        # authorization, optimistic concurrency and reminder claims. Creates
+        # and drops its own database on this job's local Postgres.
+        env:
+          EKIP_TEST_POSTGRES_URL: postgresql+asyncpg://ekip:ekip_ci_only@127.0.0.1:5432/ekip_rls_ci?sslmode=disable
+        run: uv run pytest tests/core/action_items/test_ledger_postgres.py -q
+
+      - name: Project-level access tests (real Postgres, ekip_app)
+        # Permission-faithful retrieval P0-P10: project overrides, search
+        # scoping, direct reads, stored and derived information, project access
+        # management and the release gate's revocation sweep, through REST, MCP
+        # and the agents. Only the model and embedding calls are faked. Creates
+        # and drops its own databases on this job's local Postgres.
+        env:
+          EKIP_TEST_POSTGRES_URL: postgresql+asyncpg://ekip:ekip_ci_only@127.0.0.1:5432/ekip_rls_ci?sslmode=disable
+        run: uv run pytest tests/security -v -rs
+
       - name: Summary
         if: always()
         run: |
@@ -111,5 +142,5 @@ jobs:
             echo "Real Postgres + pgvector, real migrations, ekip_app runtime role, cross-tenant isolation verified." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "### RLS Security Gate: FAIL :x:" >> "$GITHUB_STEP_SUMMARY"
-            echo "See the \"RLS tenant-isolation security check\" step's log above for exactly which check failed." >> "$GITHUB_STEP_SUMMARY"
+            echo "Open the failed step above; each failing check or test is named in its log." >> "$GITHUB_STEP_SUMMARY"
           fi

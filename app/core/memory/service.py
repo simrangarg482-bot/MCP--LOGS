@@ -15,9 +15,11 @@ AUTHORIZATION MODEL, AND WHY IT REUSES WHAT ALREADY EXISTS
     - Project visibility comes from `Identity.project_permissions`, which
       `core.users.service.resolve_identity` already populates from
       `project_memberships` (joined through `projects` to the organization).
-      A non-empty entry for a project means this person holds a membership
-      there, which is exactly the question "may they see this project's
-      shared memory?".
+      Project memory needs BOTH a membership there and `knowledge:read` from
+      it: membership alone is not permission to read what a project knows.
+    - A memory that records the incident or investigation it came from is
+      visible only to someone who can read that incident now, whatever its
+      scope.
 
     That rule is deliberately CONSERVATIVE: an organization-level admin who
     holds no explicit project membership sees no project-scoped memory. That
@@ -46,21 +48,31 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit.service import record_audit_event
 from app.core.exceptions import NotFoundError, PermissionDeniedError, ValidationError
+from app.core.incidents import access as incident_access
 from app.core.memory import repository
 from app.core.memory.schemas import Memory, MemoryCreate, MemoryUpdate, RecalledMemory
 from app.retrieval import embedding
 from app.shared.config.logging import get_logger
 from app.shared.config.settings import get_settings
+from app.shared.document_access import KNOWLEDGE_READ
 from app.shared.schemas import Identity
 
 logger = get_logger(__name__)
 
 
 def _allowed_project_ids(actor: Identity) -> list[uuid.UUID]:
-    """Projects whose shared memory this actor may see -- see the module
-    docstring for why this is membership-based rather than falling back to
-    org-level permissions."""
-    return list(actor.project_permissions.keys())
+    """Projects whose shared memory this actor may see: those where their
+    MEMBERSHIP grants `knowledge:read` -- see the module docstring for why
+    organization-level permissions deliberately do not count here."""
+    return [
+        project_id
+        for project_id, codes in actor.project_permissions.items()
+        if KNOWLEDGE_READ in codes
+    ]
+
+
+def _source_readable(actor: Identity):
+    return repository.source_clause(incident_access.readable_incidents_clause(actor))
 
 
 def _ensure_same_organization(actor: Identity, organization_id: uuid.UUID) -> None:
@@ -130,6 +142,7 @@ async def create_memory(
             organization_id=organization_id,
             actor_user_id=actor.user_id,
             allowed_project_ids=_allowed_project_ids(actor),
+            source_readable=_source_readable(actor),
         )
         if existing is None:
             raise NotFoundError(
@@ -137,6 +150,18 @@ async def create_memory(
                 error_code="memory.not_found",
                 detail={"memory_id": str(data.supersedes_memory_id)},
             )
+
+    if data.source_id is not None and not await repository.source_is_readable(
+        session,
+        data.source_type,
+        data.source_id,
+        incident_access.readable_incidents_clause(actor),
+    ):
+        raise NotFoundError(
+            "The memory's source was not found.",
+            error_code="memory.source_not_found",
+            detail={"source_id": str(data.source_id)},
+        )
 
     vector = await embedding.embed_query(data.content)
 
@@ -202,6 +227,7 @@ async def list_memories(
         organization_id=actor.organization_id,
         actor_user_id=actor.user_id,
         allowed_project_ids=_allowed_project_ids(actor),
+        source_readable=_source_readable(actor),
         limit=limit,
         offset=offset,
     )
@@ -221,6 +247,7 @@ async def get_memory(session: AsyncSession, actor: Identity, memory_id: uuid.UUI
         organization_id=actor.organization_id,
         actor_user_id=actor.user_id,
         allowed_project_ids=_allowed_project_ids(actor),
+        source_readable=_source_readable(actor),
     )
     if row is None:
         raise NotFoundError(
@@ -260,6 +287,7 @@ async def recall_relevant(
         organization_id=actor.organization_id,
         actor_user_id=actor.user_id,
         allowed_project_ids=_allowed_project_ids(actor),
+        source_readable=_source_readable(actor),
         query_embedding=query_vector,
         limit=settings.memory_recall_limit,
     )
@@ -325,6 +353,7 @@ async def update_memory(
         organization_id=actor.organization_id,
         actor_user_id=actor.user_id,
         allowed_project_ids=_allowed_project_ids(actor),
+        source_readable=_source_readable(actor),
     )
     if existing is None:
         raise NotFoundError(
@@ -378,6 +407,7 @@ async def delete_memory(
         organization_id=actor.organization_id,
         actor_user_id=actor.user_id,
         allowed_project_ids=_allowed_project_ids(actor),
+        source_readable=_source_readable(actor),
     )
 
     if visible is None:

@@ -141,6 +141,46 @@ async def _require_mutable_role_locked(
     return locked
 
 
+async def _assert_project_use_allows(
+    session: AsyncSession,
+    actor: Identity,
+    organization_id: uuid.UUID,
+    role_id: uuid.UUID,
+    before: frozenset[str],
+    added: frozenset[str],
+) -> None:
+    """Adding permissions to a role changes access on every project that uses it.
+
+    * A role with no permissions that is used on a project IS a block; giving it
+      a permission would lift that block for everyone on it, so it is refused.
+    * The actor must be able to delegate each added permission on each of those
+      projects, not only organization-wide.
+    """
+    if not added:
+        return
+    project_ids = await role_repository.project_ids_using_role(session, organization_id, role_id)
+    if not project_ids:
+        return
+    if not before:
+        raise ConflictError(
+            "This role blocks access on one or more projects, so permissions cannot be "
+            "added to it. Change those project memberships first, or create another role.",
+            error_code="role.used_as_project_block",
+            detail={"role_id": str(role_id), "projects": len(project_ids)},
+        )
+    missing = sorted(
+        code
+        for code in added
+        if not all(actor.has_permission(code, project_id=p) for p in project_ids)
+    )
+    if missing:
+        raise PermissionDeniedError(
+            "This role is used on a project where you do not hold these permissions yourself.",
+            error_code="role.permission_escalation",
+            detail={"permissions": missing},
+        )
+
+
 async def _assert_name_free(
     session: AsyncSession, organization_id: uuid.UUID, name: str, *, except_role_id: uuid.UUID | None = None
 ) -> None:
@@ -186,6 +226,7 @@ async def _to_role_models(
 ) -> list[Role]:
     codes = await role_repository.permission_codes_by_role(session, [r.id for r in rows])
     counts = await role_repository.member_counts_by_role(session, organization_id)
+    project_counts = await role_repository.project_member_counts_by_role(session, organization_id)
     return [
         Role(
             id=row.id,
@@ -194,6 +235,7 @@ async def _to_role_models(
             is_builtin=row.organization_id is None,
             permissions=codes.get(row.id, ()),
             member_count=counts.get(row.id, 0),
+            project_membership_count=project_counts.get(row.id, 0),
         )
         for row in rows
     ]
@@ -309,6 +351,9 @@ async def update_role(
     if "permissions" in fields and data.permissions is not None:
         new_codes = _validate_permission_codes(data.permissions)
         _assert_actor_holds(actor, new_codes - before_codes)  # only *added* codes need holding
+        await _assert_project_use_allows(
+            session, actor, organization_id, row.id, before_codes, new_codes - before_codes
+        )
 
     changes: dict[str, object] = {}
     if "name" in fields and data.name is not None and data.name != row.name:

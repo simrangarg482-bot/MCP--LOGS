@@ -204,6 +204,22 @@ async def upsert(session: AsyncSession, chunks: list[UpsertChunk]) -> None:
         await _store.upsert(session, collection, collection_chunks, collection_embeddings)
 
 
+async def set_document_access(
+    session: AsyncSession,
+    document_ids: list[uuid.UUID],
+    *,
+    acl_permission_code: str | None,
+    project_id: uuid.UUID | None = None,
+) -> None:
+    """Change who may retrieve already-indexed documents, without re-embedding.
+    The caller owns the `documents` rows; this keeps their chunks in step, in
+    the caller's transaction.
+    """
+    await _store.set_access(
+        session, document_ids, acl_permission_code=acl_permission_code, project_id=project_id
+    )
+
+
 async def delete(session: AsyncSession, collection: CollectionName, document_id: uuid.UUID) -> None:
     """Remove every chunk belonging to `document_id` from `collection`."""
     await _store.delete(session, collection, document_id)

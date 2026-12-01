@@ -52,8 +52,10 @@ from app.core.tenancy.schemas import (
 from app.core.users import role_service
 from app.core.users.service import require_permission, require_project_permission
 from app.database.session import set_tenant_context
+from app.retrieval import service as retrieval_service
 from app.shared.config.logging import get_logger
 from app.shared.config.settings import get_settings
+from app.shared.document_access import INTERNAL_SOURCES, KNOWLEDGE_READ, QUARANTINED
 from app.shared.email import email_delivery_configured
 from app.shared.organization_status import is_recognized, is_suspended
 from app.shared.outbound_url import UnsafeOutboundUrlError, normalize_issuer
@@ -223,6 +225,12 @@ async def create_organization(
     # The three editable starter roles (viewer / engineer / reviewer); written
     # under the new organization's context, which is active right here.
     await role_service.ensure_default_roles(session, org_row.id)
+    try:
+        await provision_internal_connectors(session, org_row.id)
+    except KmsUnavailableError:
+        # Creating the organization must not depend on key management being up;
+        # `scripts/provision_internal_connectors.py` fills the gap.
+        logger.warning("internal_connector_provisioning_failed", organization_id=str(org_row.id))
 
     if actor is not None:
         await set_tenant_context(session, actor.organization_id)
@@ -617,6 +625,46 @@ async def list_projects(
     return [Project.model_validate(row) for row in rows]
 
 
+async def list_permitted_project_ids(
+    session: AsyncSession, actor: Identity, permission_code: str
+) -> list[uuid.UUID]:
+    """Every project of the actor's organization on which they hold
+    `permission_code`, honouring project overrides in both directions
+    (`Identity.has_permission`). An empty list means "none", never "all".
+    """
+    rows = await repository.list_projects(session, actor.organization_id)
+    return [row.id for row in rows if actor.has_permission(permission_code, project_id=row.id)]
+
+
+async def require_project_in_organization(
+    session: AsyncSession, organization_id: uuid.UUID, project_id: uuid.UUID
+) -> None:
+    """Refuse a caller-supplied `project_id` that is not one of the
+    organization's projects. The foreign key alone would accept another
+    organization's project, and row-level security does not check references.
+
+    An unknown id and another organization's id are refused identically, so the
+    answer never reveals that a project exists elsewhere.
+    """
+    row = await repository.get_project_by_id(session, project_id)
+    if row is None or row.organization_id != organization_id:
+        raise ValidationError(
+            "That project does not belong to this organization.",
+            error_code="project.not_in_organization",
+            detail={"project_id": str(project_id)},
+        )
+
+
+async def list_organization_project_ids(
+    session: AsyncSession, organization_id: uuid.UUID
+) -> list[uuid.UUID]:
+    """Every project id of one organization, for access resolution. No actor and
+    no names: the caller decides which of them anyone may see.
+    """
+    rows = await repository.list_projects(session, organization_id)
+    return [row.id for row in rows]
+
+
 async def get_default_project(
     session: AsyncSession, actor: Identity, organization_id: uuid.UUID
 ) -> Project:
@@ -691,6 +739,37 @@ def _redact_credential(config: ConnectorConfig) -> ConnectorConfig:
     return config.model_copy(
         update={"credential_ref": _REDACTED_CREDENTIAL, "config": public_config}
     )
+
+
+async def provision_internal_connectors(
+    session: AsyncSession, organization_id: uuid.UUID
+) -> list[str]:
+    """Register the `incidents` and `runbooks` connectors an organization lacks,
+    and return the sources created. Without them, incidents and postmortems are
+    never indexed. A source that already has a connector in any status --
+    including one an administrator disconnected -- is left alone.
+
+    No permission check: part of creating an organization, or an operator's
+    backfill. The caller must have set the tenant context.
+    """
+    created: list[str] = []
+    for source in sorted(INTERNAL_SOURCES):
+        if await repository.has_connector_of_source(session, organization_id, source):
+            continue
+        row = await repository.insert_connector_config(
+            session,
+            organization_id=organization_id,
+            source=source,
+            # There is no external credential; the column is required and is
+            # decrypted before every sync.
+            credential_ref=await encrypt_secret(get_kms(), "internal"),
+            project_id=None,
+            config={},
+        )
+        # Eligible for scheduled reconciliation straight away.
+        await repository.update_connector_config_sync_status(session, row.id, status="active")
+        created.append(source)
+    return created
 
 
 async def register_connector(
@@ -901,6 +980,14 @@ async def resolve_live_evidence_connectors(
         )
     require_project_permission(actor, incident_project_id, _INCIDENT_READ_PERMISSION)
 
+    # Live content is filed under the connector's project (the default project
+    # for an organization-wide connector). Under enforcement it needs what the
+    # same content would need once indexed, knowledge:read there; an explicit
+    # deny-all on that project blocks it in every mode.
+    enforce = get_settings().retrieval_access_enforcement == "enforce"
+    default_row = await repository.get_default_project(session, organization_id)
+    default_project_id = default_row.id if default_row is not None else None
+
     credentials: list[LiveConnectorCredential] = []
     skipped: list[LiveConnectorSkip] = []
     rows = await repository.list_connector_configs(session, organization_id)
@@ -912,6 +999,15 @@ async def resolve_live_evidence_connectors(
         if row.source not in sources and row.source not in not_implemented_sources:
             continue
         if row.project_id is not None and row.project_id != incident_project_id:
+            continue
+        filed_under = row.project_id or default_project_id
+        # Neither case is listed as skipped: its existence is not disclosed.
+        if actor.project_permissions.get(filed_under) == frozenset():
+            continue
+        if enforce and (
+            filed_under is None
+            or not actor.has_permission(KNOWLEDGE_READ, project_id=filed_under)
+        ):
             continue
         if row.source in not_implemented_sources and row.source not in sources:
             skipped.append(
@@ -950,6 +1046,7 @@ async def resolve_live_evidence_connectors(
                 connector_config_id=row.id,
                 organization_id=row.organization_id,
                 project_id=row.project_id,
+                filed_under_project_id=filed_under,
                 source=row.source,
                 # Same rule as `_redact_credential`: underscore keys are
                 # reserved worker state (cursors) and never leave this module.
@@ -1168,7 +1265,10 @@ async def disconnect_connector(
     function ingestion's own worker calls to report sync outcomes) to set
     it, rather than inventing a second update path.
 
-    Two real, load-bearing effects of the resulting `"disconnected"` status,
+    The connector's documents are quarantined immediately; the background job
+    removes them later.
+
+    Two further effects of the resulting `"disconnected"` status,
     not just a cosmetic label:
       1. `list_active_connector_config_ids()` (`d2e5f8a3c1b6`) -- the
          `SECURITY DEFINER` function `scheduled_reconciliation`'s hourly cron
@@ -1199,12 +1299,22 @@ async def disconnect_connector(
     if row is None:
         raise RuntimeError("Connector configuration disappeared mid-update.")  # unreachable: fetched above
 
+    # In the same transaction: its documents stop being retrievable now, not
+    # when the background cleanup gets to them.
+    quarantined = await repository.quarantine_connector_documents(
+        session, organization_id, connector.id
+    )
+    await retrieval_service.set_document_access(
+        session, quarantined, acl_permission_code=QUARANTINED
+    )
+
     await record_audit_event(
         session,
         actor,
         action="connector_config.disconnect",
         resource_type="connector_config",
         resource_id=connector_config_id,
+        metadata={"documents_quarantined": len(quarantined)},
     )
     return _redact_credential(ConnectorConfig.model_validate(row))
 

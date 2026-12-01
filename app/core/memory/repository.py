@@ -29,16 +29,64 @@ from datetime import datetime
 
 from sqlalchemy import Select, and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
+from app.database.models.core_models import Incident, IncidentTimeline
 from app.database.models.memory_models import AgentMemory
+
+
+#: Provenance kinds whose `source_id` names an incident or an investigation of one.
+_INCIDENT_SOURCE_TYPES = ("incident", "investigation")
+
+
+def source_clause(readable_incidents: ColumnElement[bool]) -> ColumnElement[bool]:
+    """A memory that came from an incident or investigation is visible only
+    while that incident is readable. An unresolvable source hides it.
+    """
+    incidents = select(Incident.id).where(readable_incidents)
+    investigations = (
+        select(IncidentTimeline.id)
+        .join(Incident, Incident.id == IncidentTimeline.incident_id)
+        .where(readable_incidents)
+    )
+    return or_(
+        AgentMemory.source_id.is_(None),
+        AgentMemory.source_type.is_(None),
+        AgentMemory.source_type.not_in(_INCIDENT_SOURCE_TYPES),
+        AgentMemory.source_id.in_(incidents),
+        AgentMemory.source_id.in_(investigations),
+    )
+
+
+async def source_is_readable(
+    session: AsyncSession,
+    source_type: str | None,
+    source_id: uuid.UUID,
+    readable_incidents: ColumnElement[bool],
+) -> bool:
+    """The same rule as `source_clause`, for a memory about to be created."""
+    if source_type not in _INCIDENT_SOURCE_TYPES:
+        return True
+    incidents = select(Incident.id).where(Incident.id == source_id, readable_incidents)
+    investigations = (
+        select(IncidentTimeline.id)
+        .join(Incident, Incident.id == IncidentTimeline.incident_id)
+        .where(IncidentTimeline.id == source_id, readable_incidents)
+    )
+    for statement in (incidents, investigations):
+        if (await session.execute(statement)).first() is not None:
+            return True
+    return False
 
 
 def _visibility_clause(
     organization_id: uuid.UUID,
     actor_user_id: uuid.UUID | None,
     allowed_project_ids: Sequence[uuid.UUID],
+    source_readable: ColumnElement[bool],
 ):
-    """The authorization predicate every read shares.
+    """The authorization predicate every read shares. `source_readable`
+    (`source_clause`) applies to every scope.
 
     Three conjunctive requirements, then a disjunction over the implemented
     scopes:
@@ -90,6 +138,7 @@ def _visibility_clause(
         AgentMemory.organization_id == organization_id,
         AgentMemory.status == "active",
         or_(*scope_branches),
+        source_readable,
     )
 
 
@@ -97,9 +146,10 @@ def _visible_select(
     organization_id: uuid.UUID,
     actor_user_id: uuid.UUID | None,
     allowed_project_ids: Sequence[uuid.UUID],
+    source_readable: ColumnElement[bool],
 ) -> Select:
     return select(AgentMemory).where(
-        _visibility_clause(organization_id, actor_user_id, allowed_project_ids)
+        _visibility_clause(organization_id, actor_user_id, allowed_project_ids, source_readable)
     )
 
 
@@ -114,6 +164,7 @@ async def recall(
     organization_id: uuid.UUID,
     actor_user_id: uuid.UUID | None,
     allowed_project_ids: Sequence[uuid.UUID],
+    source_readable: ColumnElement[bool],
     query_embedding: list[float],
     limit: int,
 ) -> list[tuple[AgentMemory, float]]:
@@ -131,7 +182,7 @@ async def recall(
     distance = AgentMemory.embedding.cosine_distance(query_embedding).label("distance")
     stmt = (
         select(AgentMemory, distance)
-        .where(_visibility_clause(organization_id, actor_user_id, allowed_project_ids))
+        .where(_visibility_clause(organization_id, actor_user_id, allowed_project_ids, source_readable))
         .order_by(distance.asc())
         .limit(limit)
     )
@@ -145,6 +196,7 @@ async def list_visible(
     organization_id: uuid.UUID,
     actor_user_id: uuid.UUID | None,
     allowed_project_ids: Sequence[uuid.UUID],
+    source_readable: ColumnElement[bool],
     limit: int,
     offset: int,
 ) -> Sequence[AgentMemory]:
@@ -156,7 +208,7 @@ async def list_visible(
     the two, so the divergence would be found by a user rather than a test.
     """
     stmt = (
-        _visible_select(organization_id, actor_user_id, allowed_project_ids)
+        _visible_select(organization_id, actor_user_id, allowed_project_ids, source_readable)
         .order_by(AgentMemory.created_at.desc())
         .limit(limit)
         .offset(offset)
@@ -171,6 +223,7 @@ async def get_visible(
     organization_id: uuid.UUID,
     actor_user_id: uuid.UUID | None,
     allowed_project_ids: Sequence[uuid.UUID],
+    source_readable: ColumnElement[bool],
 ) -> AgentMemory | None:
     """One memory, but only if this actor may see it.
 
@@ -180,7 +233,7 @@ async def get_visible(
     and it puts the authorization decision somewhere a future refactor can
     drop it. Here, an id the actor may not see is simply not found.
     """
-    stmt = _visible_select(organization_id, actor_user_id, allowed_project_ids).where(
+    stmt = _visible_select(organization_id, actor_user_id, allowed_project_ids, source_readable).where(
         AgentMemory.id == memory_id
     )
     return (await session.execute(stmt)).scalars().first()

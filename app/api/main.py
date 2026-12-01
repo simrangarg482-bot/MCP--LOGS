@@ -37,6 +37,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.errors import ekip_error_handler
 from app.api.middleware import RequestContextMiddleware
 from app.api.routers import (
+    action_items,
     ask,
     auth,
     feedback,
@@ -169,6 +170,7 @@ def create_app() -> FastAPI:
     app.include_router(ask.router)
     app.include_router(feedback.router)
     app.include_router(postmortems.router)
+    app.include_router(action_items.router)
     app.include_router(knowledge.router)
     app.include_router(observability.router)
     app.include_router(tenancy.router)

@@ -10,13 +10,15 @@ and approving them to keep access secure.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.action_items import service as action_items_service
 from app.core.audit.service import record_audit_event
 from app.core.exceptions import ConflictError, NotFoundError, PermissionDeniedError, ValidationError
-from app.core.incidents import repository
+from app.core.incidents import access, evidence_access, evidence_sources, repository
 from app.core.incidents.reads import (
     list_incidents_for_ingestion as list_incidents_for_ingestion,
     list_postmortems_for_ingestion as list_postmortems_for_ingestion,
@@ -130,6 +132,8 @@ async def create_incident(
         project_id = default_project.id
 
     require_project_permission(actor, project_id, _INCIDENT_WRITE_PERMISSION)
+    if data.project_id is not None:
+        await tenancy_service.require_project_in_organization(session, organization_id, project_id)
 
     row = await repository.insert_incident(
         session,
@@ -176,14 +180,21 @@ async def list_incidents(
     """Return incidents belonging to `organization_id`, filtered/paginated
     per `query`.
 
-    Gated by an org-level `incident:read` check (no `project_id` --
-    `IncidentFilter` has no project scoping, so this always spans every
-    project in the organization; see `get_incident`'s docstring for the
-    vulnerability this closes).
+    Contains exactly the projects on which the actor holds `incident:read` --
+    the rule `get_incident` applies to each incident, honouring membership
+    overrides in both directions. Someone with no such project and no
+    organization-level `incident:read` is refused rather than shown an empty
+    list.
     """
     _ensure_same_organization(actor, organization_id)
-    require_permission(actor, _INCIDENT_READ_PERMISSION)
-    rows = await repository.list_incidents(session, organization_id, query)
+    readable = await tenancy_service.list_permitted_project_ids(
+        session, actor, _INCIDENT_READ_PERMISSION
+    )
+    if not readable:
+        require_permission(actor, _INCIDENT_READ_PERMISSION)
+    rows = await repository.list_incidents(
+        session, organization_id, query, project_ids=readable
+    )
     return [Incident.model_validate(row) for row in rows]
 
 
@@ -208,6 +219,8 @@ async def update_incident(
     _ensure_same_organization(actor, organization_id)
     existing = await _get_owned_incident(session, organization_id, incident_id)
     require_project_permission(actor, existing.project_id, _INCIDENT_WRITE_PERMISSION)
+    # The response is the incident itself, so editing must not be a way to read it.
+    require_project_permission(actor, existing.project_id, _INCIDENT_READ_PERMISSION)
 
     fields = patch.model_dump(exclude_unset=True)
     if not fields:
@@ -287,13 +300,105 @@ async def get_timeline(
     timeline entry can include investigation evidence and root-cause detail,
     so it must not be readable by anyone who couldn't read the incident
     itself.
+
+    A saved investigation may quote other incidents and other projects'
+    documents, and was saved by someone else. Every evidence item is therefore
+    authorized again for THIS reader, against live records; what they may not
+    see, and the generated text based on it, is left out of the returned entry.
+    The stored row is not changed.
     """
+    _, entries = await _timeline_for(session, actor, organization_id, incident_id)
+    return await _restrict_entries(session, actor, entries)
+
+
+async def get_timeline_for_postmortem(
+    session: AsyncSession, actor: Identity, organization_id: uuid.UUID, incident_id: uuid.UUID
+) -> list[TimelineEntry]:
+    """`get_timeline` as input for a postmortem draft: only evidence belonging
+    to the incident's own project survives (and that the requester may see),
+    because the draft is read by that project's people.
+    """
+    incident, entries = await _timeline_for(session, actor, organization_id, incident_id)
+    return await _restrict_entries(
+        session, actor, entries, only_project_id=incident.project_id
+    )
+
+
+async def _timeline_for(
+    session: AsyncSession, actor: Identity, organization_id: uuid.UUID, incident_id: uuid.UUID
+):
+    """`(incident, unfiltered entries)` for someone who may read the incident."""
     _ensure_same_organization(actor, organization_id)
     incident = await _get_owned_incident(session, organization_id, incident_id)
     require_project_permission(actor, incident.project_id, _INCIDENT_READ_PERMISSION)
 
     rows = await repository.list_timeline_entries(session, incident_id)
-    return [TimelineEntry.model_validate(row) for row in rows]
+    return incident, [TimelineEntry.model_validate(row) for row in rows]
+
+
+async def _allowed_evidence_sources(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    payloads: list[dict],
+    project_allowed: Callable[[uuid.UUID], bool],
+) -> tuple[set[uuid.UUID], dict[uuid.UUID, uuid.UUID]]:
+    """For everything the investigations in `payloads` reference: the incidents
+    that may be shown, and the postmortem -> incident mapping. Resolved against
+    live rows of this organization, in at most two queries.
+    """
+    incident_ids: set[uuid.UUID] = set()
+    postmortem_ids: set[uuid.UUID] = set()
+    for payload in payloads:
+        incidents, postmortems = evidence_access.referenced_ids(payload)
+        incident_ids |= incidents
+        postmortem_ids |= postmortems
+    postmortem_incidents = await repository.list_postmortem_incident_ids(
+        session, organization_id, postmortem_ids
+    )
+    incident_ids |= set(postmortem_incidents.values())
+    projects = await repository.list_incident_project_ids(session, organization_id, incident_ids)
+    allowed = {incident_id for incident_id, project_id in projects if project_allowed(project_id)}
+    return allowed, postmortem_incidents
+
+
+async def _restrict_entries(
+    session: AsyncSession,
+    actor: Identity,
+    entries: list[TimelineEntry],
+    *,
+    only_project_id: uuid.UUID | None = None,
+) -> list[TimelineEntry]:
+    payloads = [entry.event_data for entry in entries if entry.event_type == "investigation"]
+    if not payloads:
+        return entries
+    allowed, postmortem_incidents = await _allowed_evidence_sources(
+        session,
+        actor.organization_id,
+        payloads,
+        lambda project_id: access.can_read_project(actor, project_id)
+        and (only_project_id is None or project_id == only_project_id),
+    )
+    item_allowed = await evidence_sources.readable_items(
+        session,
+        actor,
+        [item for payload in payloads for item in payload.get("evidence") or []],
+        only_project_id=only_project_id,
+    )
+    return [
+        entry.model_copy(
+            update={
+                "event_data": evidence_access.restrict(
+                    entry.event_data,
+                    allowed_incident_ids=allowed,
+                    postmortem_incidents=postmortem_incidents,
+                    item_allowed=item_allowed,
+                )
+            }
+        )
+        if entry.event_type == "investigation"
+        else entry
+        for entry in entries
+    ]
 
 
 async def record_investigation_result(
@@ -319,13 +424,23 @@ async def record_investigation_result(
     This is enforced here, not merely trusted from the caller, so a future
     caller cannot write to a timeline its actor could not read. Manual notes
     remain separately gated by `incident:write` (`add_timeline_note`).
+
+    Evidence quoting an incident is stored only if that incident is in this
+    incident's project and readable by `actor`; otherwise the item, and the
+    generated text based on it, is dropped. Other evidence is stored with the
+    project and permission it came under, and authorized for each reader.
     """
     _ensure_same_organization(actor, organization_id)
     incident = await _get_owned_incident(session, organization_id, incident_id)
     require_project_permission(actor, incident.project_id, _INCIDENT_READ_PERMISSION)
 
+    evidence = await evidence_sources.stamp(
+        session,
+        organization_id,
+        [item.model_dump(mode="json") for item in investigation.evidence],
+    )
     event_data = {
-        "evidence": [item.model_dump(mode="json") for item in investigation.evidence],
+        "evidence": evidence,
         "hypotheses": [h.model_dump(mode="json") for h in investigation.hypotheses],
         "suggested_owner_team": investigation.suggested_owner_team,
         "suggested_next_steps": investigation.suggested_next_steps,
@@ -342,6 +457,18 @@ async def record_investigation_result(
             else None
         ),
     }
+    allowed, postmortem_incidents = await _allowed_evidence_sources(
+        session,
+        organization_id,
+        [event_data],
+        lambda project_id: project_id == incident.project_id
+        and access.can_read_project(actor, project_id),
+    )
+    event_data = evidence_access.restrict(
+        event_data,
+        allowed_incident_ids=allowed,
+        postmortem_incidents=postmortem_incidents,
+    )
     row = await repository.insert_timeline_entry(
         session,
         organization_id=organization_id,
@@ -379,7 +506,7 @@ async def create_postmortem(
     one postmortem per incident (DATABASE_DESIGN.md).
     """
     _ensure_same_organization(actor, organization_id)
-    await _get_owned_incident(session, organization_id, incident_id)
+    incident = await _get_owned_incident(session, organization_id, incident_id)
 
     existing_postmortem = await repository.get_postmortem_by_incident_id(session, incident_id)
     if existing_postmortem is not None:
@@ -394,9 +521,20 @@ async def create_postmortem(
         organization_id=organization_id,
         incident_id=incident_id,
         root_cause=root_cause,
-        action_items=[item.model_dump() for item in (action_items or [])],
+        action_items=[action_items_service.item_to_json(item) for item in (action_items or [])],
         generated_by=actor.audit_tag,
     )
+    if action_items:
+        stored = await action_items_service.sync_draft_items(
+            session,
+            actor,
+            row,
+            action_items,
+            project_id=incident.project_id,
+            origin=action_items_service.origin_for(actor.audit_tag),
+            validate=False,
+        )
+        row = await repository.update_postmortem(session, row.id, action_items=stored)
     await record_audit_event(
         session,
         actor,
@@ -423,6 +561,7 @@ async def trigger_postmortem_generation(
     """
     _ensure_same_organization(actor, organization_id)
     incident = await _get_owned_incident(session, organization_id, incident_id)
+    require_project_permission(actor, incident.project_id, _POSTMORTEM_WRITE_PERMISSION)
 
     if incident.status not in ("resolved", "closed"):
         raise ConflictError(
@@ -430,8 +569,6 @@ async def trigger_postmortem_generation(
             error_code="postmortem.incident_not_resolved",
             detail={"incident_id": str(incident_id), "status": incident.status},
         )
-
-    require_project_permission(actor, incident.project_id, _POSTMORTEM_WRITE_PERMISSION)
 
     existing_postmortem = await repository.get_postmortem_by_incident_id(session, incident_id)
     if existing_postmortem is not None:
@@ -474,32 +611,38 @@ async def trigger_postmortem_generation(
 async def get_postmortem(
     session: AsyncSession, actor: Identity, organization_id: uuid.UUID, postmortem_id: uuid.UUID
 ) -> Postmortem:
-    """Fetch one postmortem (draft or published).
-
-    Approved/published postmortems are readable by anyone in the
-    organization; a still-draft/in-review one requires `postmortem:write`
-    or `postmortem:approve` -- mirroring `core.knowledge.service.
-    get_document`'s identical published-vs-proposed gate. Unlike `list_
-    recent_postmortems`'s own "read-only, no gate" note just below (which
-    only ever returns already-reviewed postmortems, so needs no gate), this
-    function can return a draft -- and until this fix, it did so to any org
-    member holding a raw postmortem id, with no permission check at all.
+    """Fetch one postmortem (draft or published) -- see
+    `_require_postmortem_readable` for who may.
     """
     _ensure_same_organization(actor, organization_id)
     row = await _get_owned_postmortem(session, organization_id, postmortem_id)
+    incident = await repository.get_incident_by_id(session, row.incident_id)
+    _require_postmortem_readable(actor, row, incident.project_id if incident is not None else None)
+    return await action_items_service.project_postmortem(session, Postmortem.model_validate(row))
+
+
+def _require_postmortem_readable(actor: Identity, row, project_id: uuid.UUID | None) -> None:
+    """Who may read a postmortem of an incident in `project_id`:
+
+    * draft / in review: `postmortem:write` or `postmortem:approve`;
+    * approved / published: one of those, or `incident:read`.
+
+    Project-scoped: belonging to the organization is not enough. A postmortem
+    quotes its incident and carries its action items.
+    """
+    if access.can_read_postmortem(actor, row.status, project_id):
+        return
     if row.status not in ("approved", "published"):
-        incident = await repository.get_incident_by_id(session, row.incident_id)
-        project_id = incident.project_id if incident is not None else None
-        if not (
-            actor.has_permission(_POSTMORTEM_WRITE_PERMISSION, project_id=project_id)
-            or actor.has_permission(_POSTMORTEM_APPROVE_PERMISSION, project_id=project_id)
-        ):
-            raise PermissionDeniedError(
-                "This postmortem has not been reviewed yet.",
-                error_code="postmortem.not_reviewed",
-                detail={"postmortem_id": str(postmortem_id)},
-            )
-    return Postmortem.model_validate(row)
+        raise PermissionDeniedError(
+            "This postmortem has not been reviewed yet.",
+            error_code="postmortem.not_reviewed",
+            detail={"postmortem_id": str(row.id)},
+        )
+    raise PermissionDeniedError(
+        "You do not have permission to view this project's postmortems.",
+        error_code="permission_denied",
+        detail={"required_permission": _INCIDENT_READ_PERMISSION},
+    )
 
 
 async def get_postmortem_by_incident(
@@ -521,14 +664,12 @@ async def get_postmortem_by_incident(
     there already a postmortem, and if so what's its id" without this.
     Backs `GET /incidents/{incident_id}/postmortem`.
 
-    Applies the exact same read gate `get_postmortem` does (approved/
-    published open to any org member; draft/in-review requires
-    `postmortem:write` or `postmortem:approve`) -- this is the same
-    resource, just looked up by a different key, so it must not be a wider
-    door into the same data.
+    Applies the exact same read gate `get_postmortem` does
+    (`_require_postmortem_readable`) -- this is the same resource, just looked
+    up by a different key, so it must not be a wider door into the same data.
     """
     _ensure_same_organization(actor, organization_id)
-    await _get_owned_incident(session, organization_id, incident_id)
+    incident = await _get_owned_incident(session, organization_id, incident_id)
 
     row = await repository.get_postmortem_by_incident_id(session, incident_id)
     if row is None or row.organization_id != organization_id:
@@ -538,19 +679,8 @@ async def get_postmortem_by_incident(
             detail={"incident_id": str(incident_id)},
         )
 
-    if row.status not in ("approved", "published"):
-        incident = await repository.get_incident_by_id(session, incident_id)
-        project_id = incident.project_id if incident is not None else None
-        if not (
-            actor.has_permission(_POSTMORTEM_WRITE_PERMISSION, project_id=project_id)
-            or actor.has_permission(_POSTMORTEM_APPROVE_PERMISSION, project_id=project_id)
-        ):
-            raise PermissionDeniedError(
-                "This postmortem has not been reviewed yet.",
-                error_code="postmortem.not_reviewed",
-                detail={"postmortem_id": str(row.id)},
-            )
-    return Postmortem.model_validate(row)
+    _require_postmortem_readable(actor, row, incident.project_id)
+    return await action_items_service.project_postmortem(session, Postmortem.model_validate(row))
 
 
 async def list_recent_postmortems(
@@ -559,6 +689,7 @@ async def list_recent_postmortems(
     organization_id: uuid.UUID,
     *,
     limit: int = 5,
+    project_id: uuid.UUID | None = None,
 ) -> list[Postmortem]:
     """Return the most recent reviewed postmortems for `organization_id`
     (`approved`/`published` only -- an unreviewed `draft` hasn't been vetted
@@ -566,12 +697,19 @@ async def list_recent_postmortems(
     for a *different* incident could propagate an unreviewed root cause).
 
     Backs the Investigation Agent's "existing postmortems" evidence source
-    (`agents.investigation.evidence`) -- a read-only lookup, so no
-    `require_permission` gate, matching `get_incident`/`list_incidents`.
+    (`agents.investigation.evidence`).
+
+    Only postmortems of incidents the actor may read (`incident:read` on the
+    incident's project), optionally narrowed to `project_id`. Someone with no
+    readable project gets an empty list.
     """
     _ensure_same_organization(actor, organization_id)
     rows = await repository.list_postmortems_by_organization(
-        session, organization_id, statuses=("approved", "published"), limit=limit
+        session,
+        organization_id,
+        statuses=("approved", "published"),
+        limit=limit,
+        incident_filter=access.readable_incidents_clause(actor, only_project_id=project_id),
     )
     return [Postmortem.model_validate(row) for row in rows]
 
@@ -609,10 +747,36 @@ async def update_postmortem(
     incident = await repository.get_incident_by_id(session, existing.incident_id)
     project_id = incident.project_id if incident is not None else None
     require_permission(actor, _POSTMORTEM_WRITE_PERMISSION, project_id=project_id)
+    # The response is the postmortem itself (even for an empty patch).
+    require_permission(actor, _INCIDENT_READ_PERMISSION, project_id=project_id)
 
     fields = patch.model_dump(exclude_unset=True)
     if not fields:
         return Postmortem.model_validate(existing)
+
+    if "action_items" in fields:
+        if patch.action_items is None:
+            raise ValidationError(
+                "action_items cannot be null; send an empty list to remove every item.",
+                error_code="postmortem.invalid_action_items",
+            )
+        # Lock, then re-check: an approval committed a moment ago must win.
+        existing = await repository.lock_postmortem(session, postmortem_id)
+        if existing.status not in ("draft", "in_review"):
+            raise ConflictError(
+                "Only a draft or in-review postmortem can be edited.",
+                error_code="postmortem.not_editable",
+                detail={"status": existing.status},
+            )
+        fields["action_items"] = await action_items_service.sync_draft_items(
+            session,
+            actor,
+            existing,
+            patch.action_items,
+            project_id=incident.project_id,
+            origin="manual",
+            validate=True,
+        )
 
     row = await repository.update_postmortem(session, postmortem_id, **fields)
     if row is None:
@@ -662,10 +826,25 @@ async def approve_postmortem(
     incident = await repository.get_incident_by_id(session, existing.incident_id)
     project_id = incident.project_id if incident is not None else None
     require_permission(actor, _POSTMORTEM_APPROVE_PERMISSION, project_id=project_id)
+    # Nobody can review what they may not read, and the response is the text.
+    require_permission(actor, _INCIDENT_READ_PERMISSION, project_id=project_id)
 
-    row = await repository.update_postmortem(
-        session, postmortem_id, status="approved", reviewed_by=actor.user_id
-    )
+    existing = await repository.lock_postmortem(session, postmortem_id)
+    if existing.status not in ("draft", "in_review"):
+        raise ConflictError(
+            "Only a draft or in-review postmortem can be approved.",
+            error_code="postmortem.not_reviewable",
+            detail={"status": existing.status},
+        )
+    changes: dict = {"status": "approved", "reviewed_by": actor.user_id}
+    # From here on the action items are commitments: make sure each has its row.
+    if incident is not None:
+        stored = await action_items_service.sync_on_approval(
+            session, actor, existing, incident.project_id
+        )
+        if stored is not None:
+            changes["action_items"] = stored
+    row = await repository.update_postmortem(session, postmortem_id, **changes)
     if row is None:
         raise RuntimeError("Postmortem disappeared mid-approval.")  # unreachable: fetched above
 
@@ -677,4 +856,4 @@ async def approve_postmortem(
         resource_id=postmortem_id,
         metadata={"organization_id": str(organization_id)},
     )
-    return Postmortem.model_validate(row)
+    return await action_items_service.project_postmortem(session, Postmortem.model_validate(row))

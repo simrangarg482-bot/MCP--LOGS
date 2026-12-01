@@ -87,6 +87,13 @@ def _install(monkeypatch, model: _RlsModel, *, new_org_label: str = "NEW") -> uu
         model.events.append(("default_roles", organization_id))
         return []
 
+    async def fake_provision(session, organization_id):
+        # connector rows are RLS-protected: only writable under the new organization
+        model.check_write("connector_configs", organization_id)
+        model.events.append(("internal_connectors", organization_id))
+        return []
+
+    monkeypatch.setattr(tenancy_service, "provision_internal_connectors", fake_provision)
     monkeypatch.setattr(tenancy_service.role_service, "ensure_default_roles", fake_ensure_default_roles)
     monkeypatch.setattr(tenancy_service.repository, "get_organization_by_slug", fake_get_by_slug)
     monkeypatch.setattr(tenancy_service.repository, "insert_organization", fake_insert_organization)
@@ -127,6 +134,7 @@ async def test_authenticated_create_organization_exact_operation_order(monkeypat
         "set_context:NEW",  # only then switch to the new organization
         "insert_project:NEW",  # default project under the new organization's context
         "default_roles:NEW",  # starter roles, also under the new organization's context
+        "internal_connectors:NEW",
         "set_context:CALLER",  # caller's context restored
     ]
     assert model.context == caller_org  # the request does not stay scoped to the new org
@@ -146,6 +154,7 @@ async def test_unauthenticated_create_organization_preserves_existing_behavior(m
         "set_context:NEW",
         "insert_project:NEW",
         "default_roles:NEW",
+        "internal_connectors:NEW",
     ]  # no audit, and nothing restored
     assert model.context == new_org_id  # the new org's context stays set, as signup expects
 

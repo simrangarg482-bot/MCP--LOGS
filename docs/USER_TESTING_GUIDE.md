@@ -720,7 +720,7 @@ Only for the technically curious — this repo gives you zero scaffolding for it
 | `scripts/` | Process entrypoints + one-off dev utilities | `run_api_server.py`, `run_mcp_server.py`, `seed_test_organization.py`, `diagnose_db_connection.py` | Entrypoints are critical; the rest are dev conveniences |
 | `tests/` | pytest suite mirroring `app/`'s structure | — | Not runtime-critical, but should stay green |
 | `docs/` | Design/planning docs — **several are stale**, see §3.4 | `ENGINEERING_DECISIONS.md`, `AGENT_WORKFLOWS.md`, `DATABASE_DESIGN.md`, `PROJECT_STATUS.md` (stale), `PROJECT_STRUCTURE.md` (stale) | No — documentation only |
-| (repo root) | Top-level review/strategy docs | `EKIP_TENANT_ISOLATION_SECURITY_REVIEW.md`, `EKIP_STRATEGIC_ANALYSIS.md`, `EKIP_CODE_READING_ROADMAP.md` | No — documentation only, cross-check claims against code |
+| (repo root) | Top-level review/strategy docs | `EKIP_TENANT_ISOLATION_SECURITY_REVIEW.md`, `EKIP_STRATEGIC_ANALYSIS.md`, `cleanup_quarantine/old_documents/EKIP_CODE_READING_ROADMAP.md` | No — documentation only, cross-check claims against code |
 
 ---
 

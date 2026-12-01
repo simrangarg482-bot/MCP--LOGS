@@ -27,13 +27,13 @@ from datetime import UTC, datetime, timedelta
 from langchain_core.language_models import BaseChatModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.access import all_projects_filters
 from app.agents.knowledge_gap import repository
 from app.agents.knowledge_gap.clustering import cluster_by_similarity, cosine_similarity
 from app.agents.prompt_safety import build_messages
 from app.database.models.agent_models import AgentExecution, KnowledgeGapReport
 from app.retrieval import embedding
 from app.retrieval import service as retrieval_service
-from app.retrieval.schemas import SearchFilters
 from app.shared.config.logging import get_logger
 
 logger = get_logger(__name__)
@@ -121,7 +121,9 @@ async def _resolve_suggested_action(
     a code chunk, so only that collection is a candidate for "update this
     instead of writing a new one."
     """
-    filters = SearchFilters(organization_id=organization_id)
+    # A system job: it may match any project's document. What it stores is
+    # authorized again for each reader (`agents.service.list_gap_reports`).
+    filters = await all_projects_filters(session, organization_id)
     results = await retrieval_service.search(
         session, topic, filters, top_k=1, collection="documentation"
     )

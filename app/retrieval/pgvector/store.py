@@ -25,7 +25,18 @@ from __future__ import annotations
 import uuid
 
 from sqlalchemy import delete as sql_delete
-from sqlalchemy import func, literal, literal_column, or_, select, text, union_all
+from sqlalchemy import (
+    and_,
+    false,
+    func,
+    literal,
+    literal_column,
+    or_,
+    select,
+    text,
+    union_all,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,6 +55,10 @@ from app.retrieval.schemas import (
     UpsertChunk,
     validate_top_k,
 )
+from app.shared.config.logging import get_logger
+from app.shared.document_access import INTERNAL_SOURCES, OPEN_UNTIL_ENFORCED, QUARANTINED
+
+logger = get_logger(__name__)
 
 # Backs `search_all`/`lexical_search_all` (the "search every collection"
 # fast path `retrieval.service.search(collection=None)` uses) -- these three
@@ -147,6 +162,134 @@ def _repository_filter_clause(collection: CollectionName, model: type, repositor
     return model.repo_full_name == repository
 
 
+def _acl_clause(model: type, filters: SearchFilters):
+    """A chunk's `acl_permission_code`, if any, must be held -- except the codes
+    that restrict nothing until project enforcement is switched on."""
+    return or_(
+        model.acl_permission_code.is_(None),
+        model.acl_permission_code.in_(sorted(filters.permission_codes | OPEN_UNTIL_ENFORCED)),
+    )
+
+
+def _not_quarantined():
+    """Judged on the document row as well as the chunk: `documents` is authoritative."""
+    return Document.acl_permission_code.is_distinct_from(QUARANTINED)
+
+
+def _granted_projects(filters: SearchFilters) -> list[uuid.UUID]:
+    return sorted({p for grant in filters.grants for p in grant.project_ids})
+
+
+def _nothing_permitted(filters: SearchFilters) -> bool:
+    """Enforcing with no project at all: there is nothing to query."""
+    return filters.enforcement == "enforce" and not _granted_projects(filters)
+
+
+def _grant_clause(filters: SearchFilters):
+    """The document requires a permission the search holds ON ITS PROJECT. The
+    document row is authoritative; a NULL or unknown code matches no grant.
+    """
+    return or_(
+        false(),
+        *(
+            and_(
+                Document.acl_permission_code == grant.permission_code,
+                Document.project_id.in_(sorted(grant.project_ids)),
+            )
+            for grant in filters.grants
+            if grant.project_ids
+        ),
+    )
+
+
+def _outside_denied_projects(model: type, filters: SearchFilters):
+    """General content must be attributed, and to a project that is not denied:
+    unreliable attribution could be a denied project's. Incidents and
+    postmortems are judged by their live incident instead (`excluded_documents`),
+    which is authoritative where the stored project may be stale.
+    """
+    denied = sorted(filters.denied_project_ids)
+    return or_(
+        Document.source.in_(sorted(INTERNAL_SOURCES)),
+        and_(
+            Document.project_id.not_in(denied),
+            model.project_id.not_in(denied),
+            Document.acl_permission_code.in_(sorted(OPEN_UNTIL_ENFORCED)),
+        ),
+    )
+
+
+def _apply_access(stmt, model: type, filters: SearchFilters):
+    """Every access constraint of `filters`, as part of the query itself -- so
+    it applies before ranking and limits. Every query below must call this.
+    """
+    stmt = stmt.where(_not_quarantined())
+    if filters.enforcement == "enforce":
+        stmt = (
+            stmt.where(_grant_clause(filters))
+            # lets the chunk table's own index narrow the scan
+            .where(model.project_id.in_(_granted_projects(filters)))
+            # a chunk that disagrees with its document is not returned
+            .where(model.project_id == Document.project_id)
+        )
+    else:
+        stmt = stmt.where(_acl_clause(model, filters))
+        if filters.denied_project_ids:
+            stmt = stmt.where(_outside_denied_projects(model, filters))
+    if filters.excluded_documents is not None:
+        stmt = stmt.where(model.document_id.not_in(filters.excluded_documents))
+    return stmt
+
+
+def _enforced_chunk_ids(model: type, filters: SearchFilters, chunk_ids):
+    """Of `chunk_ids`, those enforcement would keep: the same three conditions
+    `_apply_access` adds when enforcing, so the report cannot drift from them.
+    """
+    return (
+        select(model.id)
+        .join(Document, Document.id == model.document_id)
+        .where(model.organization_id == filters.organization_id)
+        .where(model.id.in_(chunk_ids))
+        .where(_grant_clause(filters))
+        .where(model.project_id.in_(_granted_projects(filters)))
+        .where(model.project_id == Document.project_id)
+    )
+
+
+async def _report_would_remove(
+    session: AsyncSession, filters: SearchFilters, rows, *, path: str, collection: str
+) -> None:
+    """`report` mode: log how many of these results enforcement would remove.
+    Counts only. Never affects the search.
+    """
+    if filters.enforcement != "report" or not rows:
+        return
+    try:
+        async with session.begin_nested():
+            allowed: set = set()
+            if _granted_projects(filters):
+                by_collection: dict[str, list] = {}
+                for row in rows:
+                    name = getattr(row, "collection", collection)
+                    by_collection.setdefault(name, []).append(row.id)
+                for name, chunk_ids in by_collection.items():
+                    statement = _enforced_chunk_ids(
+                        _SINGLE_COLLECTION_MODELS[name], filters, chunk_ids
+                    )
+                    allowed.update((await session.execute(statement)).scalars().all())
+        removed = sum(1 for row in rows if row.id not in allowed)
+        logger.info(
+            "retrieval_access_report",
+            organization_id=str(filters.organization_id),
+            path=path,
+            collection=collection,
+            returned=len(rows),
+            would_remove=removed,
+        )
+    except Exception as exc:  # noqa: BLE001 -- measurement must not break search
+        logger.warning("retrieval_access_report_failed", error_type=type(exc).__name__)
+
+
 class PgVectorStore:
     """The pgvector `VectorStore` implementation. Stateless (holds no
     per-instance connection or config) -- every method takes the session
@@ -186,6 +329,8 @@ class PgVectorStore:
         unconditionally.
         """
         validate_top_k(top_k)
+        if _nothing_permitted(filters):
+            return []
         model = _SINGLE_COLLECTION_MODELS[collection]
         distance = model.embedding.max_inner_product(query_embedding)
         await _apply_vector_search_settings(session)
@@ -220,17 +365,12 @@ class PgVectorStore:
             # an in-progress backfill) out of results. Same reasoning, and
             # same need to repeat it in every query below, as `deleted_at`.
             .where(Document.superseded_at.is_(None))
-            .where(
-                or_(
-                    model.acl_permission_code.is_(None),
-                    model.acl_permission_code.in_(filters.permission_codes),
-                )
-            )
         )
         if filters.project_ids is not None:
             stmt = stmt.where(model.project_id.in_(filters.project_ids))
         if filters.repository is not None:
             stmt = stmt.where(_repository_filter_clause(collection, model, filters.repository))
+        stmt = _apply_access(stmt, model, filters)
 
         rows = (await session.execute(stmt.order_by(distance.asc()).limit(top_k))).all()
         telemetry.record_dense_search(path="search", collection=collection)
@@ -255,6 +395,7 @@ class PgVectorStore:
                 has_project_filter=filters.project_ids is not None,
                 has_repository_filter=filters.repository is not None,
             )
+        await _report_would_remove(session, filters, rows, path="search", collection=collection)
         metadata_by_document = await self._load_metadata_by_document(
             session, [row.document_id for row in rows] if include_metadata else []
         )
@@ -297,17 +438,12 @@ class PgVectorStore:
                 .where(model.organization_id == filters.organization_id)
                 .where(Document.deleted_at.is_(None))
                 .where(Document.superseded_at.is_(None))
-                .where(
-                    or_(
-                        model.acl_permission_code.is_(None),
-                        model.acl_permission_code.in_(filters.permission_codes),
-                    )
-                )
             )
             if filters.project_ids is not None:
                 stmt = stmt.where(model.project_id.in_(filters.project_ids))
             if filters.repository is not None:
                 stmt = stmt.where(_repository_filter_clause(collection, model, filters.repository))
+            stmt = _apply_access(stmt, model, filters)
             order = _exact_order(distance) if exact else distance
             branches.append(stmt.order_by(order.asc()).limit(top_k))
         combined = union_all(*branches).subquery()
@@ -337,6 +473,8 @@ class PgVectorStore:
         i.e. exact -- see `_exact_order`.
         """
         validate_top_k(top_k)
+        if _nothing_permitted(filters):
+            return []
         # Built (and validated -- an unsupported repository filter raises here)
         # before any statement is sent.
         approximate = self._dense_all_statement(query_embedding, filters, top_k, exact=False)
@@ -357,6 +495,7 @@ class PgVectorStore:
                 has_project_filter=filters.project_ids is not None,
                 has_repository_filter=filters.repository is not None,
             )
+        await _report_would_remove(session, filters, rows, path="search_all", collection="all")
         return [
             ScoredChunk(
                 chunk_id=row.id,
@@ -381,6 +520,8 @@ class PgVectorStore:
     ) -> list[ScoredChunk]:
         """Lexically search all collections in one database round-trip."""
         validate_top_k(top_k)
+        if _nothing_permitted(filters):
+            return []
         branches = []
         for collection, model in _COLLECTION_MODELS.items():
             tsquery = func.websearch_to_tsquery("english", query_text)
@@ -402,22 +543,19 @@ class PgVectorStore:
                 .where(model.organization_id == filters.organization_id)
                 .where(Document.deleted_at.is_(None))
                 .where(Document.superseded_at.is_(None))
-                .where(
-                    or_(
-                        model.acl_permission_code.is_(None),
-                        model.acl_permission_code.in_(filters.permission_codes),
-                    )
-                )
             )
             if filters.project_ids is not None:
                 stmt = stmt.where(model.project_id.in_(filters.project_ids))
             if filters.repository is not None:
                 stmt = stmt.where(_repository_filter_clause(collection, model, filters.repository))
-            branches.append(stmt)
+            branches.append(_apply_access(stmt, model, filters))
         combined = union_all(*branches).subquery()
         rows = (
             await session.execute(select(combined).order_by(combined.c.rank.desc()).limit(top_k))
         ).all()
+        await _report_would_remove(
+            session, filters, rows, path="lexical_search_all", collection="all"
+        )
         return [
             ScoredChunk(
                 chunk_id=row.id,
@@ -455,6 +593,8 @@ class PgVectorStore:
         `include_metadata` -- see `search()`'s docstring, same contract.
         """
         validate_top_k(top_k)
+        if _nothing_permitted(filters):
+            return []
         model = _SINGLE_COLLECTION_MODELS[collection]
         tsquery = func.plainto_tsquery("english", query_text)
         rank = func.ts_rank_cd(model.content_tsv, tsquery).label("rank")
@@ -479,22 +619,20 @@ class PgVectorStore:
             # unfiltered lexical one would reintroduce the exact leak.
             .where(Document.deleted_at.is_(None))
             .where(Document.superseded_at.is_(None))
-            .where(
-                or_(
-                    model.acl_permission_code.is_(None),
-                    model.acl_permission_code.in_(filters.permission_codes),
-                )
-            )
         )
         if filters.project_ids is not None:
             stmt = stmt.where(model.project_id.in_(filters.project_ids))
         if filters.repository is not None:
             stmt = stmt.where(_repository_filter_clause(collection, model, filters.repository))
+        stmt = _apply_access(stmt, model, filters)
 
         stmt = stmt.order_by(rank.desc()).limit(top_k)
 
         result = await session.execute(stmt)
         rows = result.all()
+        await _report_would_remove(
+            session, filters, rows, path="lexical_search", collection=collection
+        )
         metadata_by_document = await self._load_metadata_by_document(
             session, [row.document_id for row in rows] if include_metadata else []
         )
@@ -600,6 +738,31 @@ class PgVectorStore:
         )
         await session.execute(stmt)
         await session.flush()
+
+    async def set_access(
+        self,
+        session: AsyncSession,
+        document_ids: list[uuid.UUID],
+        *,
+        acl_permission_code: str | None,
+        project_id: uuid.UUID | None = None,
+    ) -> None:
+        """Rewrite the access columns of these documents' chunks in every
+        collection, leaving content and embeddings alone. `project_id=None`
+        keeps each chunk's project.
+        """
+        if not document_ids:
+            return
+        values: dict = {"acl_permission_code": acl_permission_code}
+        if project_id is not None:
+            values["project_id"] = project_id
+        for model in _SINGLE_COLLECTION_MODELS.values():
+            await session.execute(
+                update(model)
+                .where(model.document_id.in_(document_ids))
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
 
     async def delete(
         self, session: AsyncSession, collection: CollectionName, document_id: uuid.UUID

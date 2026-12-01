@@ -6,7 +6,27 @@ package's tests).
 
 from __future__ import annotations
 
+import os
+
 import pytest
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """With `EKIP_FAIL_ON_SKIP=1` (the CI security gate), a skipped test is a
+    failure. The PostgreSQL tests skip themselves when their database settings
+    are missing, which would otherwise leave a green gate that checked nothing.
+    """
+    outcome = yield
+    report = outcome.get_result()
+    if (
+        os.environ.get("EKIP_FAIL_ON_SKIP") == "1"
+        and report.skipped
+        and not hasattr(report, "wasxfail")
+    ):
+        reason = report.longrepr[-1] if isinstance(report.longrepr, tuple) else report.longrepr
+        report.outcome = "failed"
+        report.longrepr = f"{item.nodeid} was skipped in a run that forbids skipping: {reason}"
 
 
 @pytest.fixture(autouse=True)

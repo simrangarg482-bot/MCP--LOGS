@@ -15,7 +15,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterable, Sequence
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.models.core_models import Permission, Role, RolePermission, User, UserRole
@@ -265,3 +265,130 @@ async def delete_user_role(
 
 async def get_user(session: AsyncSession, user_id: uuid.UUID) -> User | None:
     return await session.get(User, user_id)
+
+
+# --- project memberships (project-level overrides) ----------------------------
+
+#: First key of the advisory lock serializing changes to one person's project
+#: access (see `core.users.repository` for the organization-admin namespace).
+_PROJECT_ACCESS_LOCK_NAMESPACE = 7002
+
+
+async def acquire_project_access_lock(
+    session: AsyncSession, organization_id: uuid.UUID, user_id: uuid.UUID
+) -> None:
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:namespace, hashtext(:key))"),
+        {"namespace": _PROJECT_ACCESS_LOCK_NAMESPACE, "key": f"{organization_id}:{user_id}"},
+    )
+
+
+async def get_organization_project(
+    session: AsyncSession, organization_id: uuid.UUID, project_id: uuid.UUID
+) -> Project | None:
+    stmt = select(Project).where(
+        Project.id == project_id, Project.organization_id == organization_id
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def share_lock_custom_roles(
+    session: AsyncSession, organization_id: uuid.UUID, role_ids: Iterable[uuid.UUID]
+) -> None:
+    """Hold this organization's roles still while they are attached: editing or
+    deleting a role takes `FOR UPDATE`, which conflicts. Built-in roles cannot
+    change, and row-level security would hide them from a locking read.
+    """
+    ids = list(role_ids)
+    if not ids:
+        return
+    await session.execute(
+        select(Role.id)
+        .where(Role.id.in_(ids), Role.organization_id == organization_id)
+        .order_by(Role.id)
+        .with_for_update(read=True, of=Role)
+    )
+
+
+async def project_role_ids_by_user(
+    session: AsyncSession, organization_id: uuid.UUID, project_id: uuid.UUID
+) -> dict[uuid.UUID, tuple[uuid.UUID, ...]]:
+    stmt = (
+        select(ProjectMembership.user_id, ProjectMembership.role_id)
+        .join(Project, Project.id == ProjectMembership.project_id)
+        .where(
+            ProjectMembership.project_id == project_id,
+            Project.organization_id == organization_id,
+        )
+    )
+    grouped: dict[uuid.UUID, list[uuid.UUID]] = {}
+    for user_id, role_id in (await session.execute(stmt)).all():
+        grouped.setdefault(user_id, []).append(role_id)
+    return {user_id: tuple(sorted(ids, key=str)) for user_id, ids in grouped.items()}
+
+
+async def replace_project_roles(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    project_id: uuid.UUID,
+    user_id: uuid.UUID,
+    role_ids: Iterable[uuid.UUID],
+) -> None:
+    """Make the person's roles on this project exactly `role_ids` (empty removes
+    the membership). The project filter repeats the organization on purpose.
+    """
+    own_project = select(Project.id).where(
+        Project.id == project_id, Project.organization_id == organization_id
+    )
+    await session.execute(
+        delete(ProjectMembership).where(
+            ProjectMembership.user_id == user_id,
+            ProjectMembership.project_id.in_(own_project),
+        )
+    )
+    for role_id in sorted(set(role_ids), key=str):
+        session.add(
+            ProjectMembership(user_id=user_id, project_id=project_id, role_id=role_id)
+        )
+    await session.flush()
+
+
+async def project_ids_using_role(
+    session: AsyncSession, organization_id: uuid.UUID, role_id: uuid.UUID
+) -> list[uuid.UUID]:
+    stmt = (
+        select(ProjectMembership.project_id)
+        .join(Project, Project.id == ProjectMembership.project_id)
+        .where(ProjectMembership.role_id == role_id, Project.organization_id == organization_id)
+        .distinct()
+    )
+    return list((await session.execute(stmt)).scalars().all())
+
+
+async def project_member_counts_by_role(
+    session: AsyncSession, organization_id: uuid.UUID
+) -> dict[uuid.UUID, int]:
+    """Project memberships (person and project pairs) that use each role."""
+    stmt = (
+        select(ProjectMembership.role_id, func.count())
+        .join(Project, Project.id == ProjectMembership.project_id)
+        .where(Project.organization_id == organization_id)
+        .group_by(ProjectMembership.role_id)
+    )
+    return {role_id: int(count) for role_id, count in (await session.execute(stmt)).all()}
+
+
+async def organization_permissions_by_user(
+    session: AsyncSession, organization_id: uuid.UUID
+) -> dict[uuid.UUID, frozenset[str]]:
+    stmt = (
+        select(UserRole.user_id, Permission.code)
+        .join(RolePermission, RolePermission.role_id == UserRole.role_id)
+        .join(Permission, Permission.id == RolePermission.permission_id)
+        .where(UserRole.organization_id == organization_id)
+        .distinct()
+    )
+    grouped: dict[uuid.UUID, set[str]] = {}
+    for user_id, code in (await session.execute(stmt)).all():
+        grouped.setdefault(user_id, set()).add(code)
+    return {user_id: frozenset(codes) for user_id, codes in grouped.items()}

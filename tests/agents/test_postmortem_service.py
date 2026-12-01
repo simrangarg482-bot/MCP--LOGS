@@ -120,7 +120,7 @@ async def test_generate_postmortem_maps_transient_llm_outage_to_503(monkeypatch)
     monkeypatch.setattr(agents_service.cost_budget, "check_cost_budget", no_cost_budget)
     monkeypatch.setattr(agents_service.repository, "insert_agent_execution", fake_insert)
     monkeypatch.setattr(agents_service.repository, "update_agent_execution", fake_update)
-    monkeypatch.setattr(agents_service.incidents_service, "get_timeline", fake_get_timeline)
+    monkeypatch.setattr(agents_service.incidents_service, "get_timeline_for_postmortem", fake_get_timeline)
     monkeypatch.setattr(agents_service, "run_postmortem_pipeline", down_pipeline)
 
     with pytest.raises(ServiceUnavailableError) as excinfo:
@@ -154,7 +154,7 @@ async def test_generate_postmortem_still_propagates_a_real_bug_unchanged(monkeyp
     monkeypatch.setattr(agents_service.cost_budget, "check_cost_budget", no_cost_budget)
     monkeypatch.setattr(agents_service.repository, "insert_agent_execution", fake_insert)
     monkeypatch.setattr(agents_service.repository, "update_agent_execution", fake_update)
-    monkeypatch.setattr(agents_service.incidents_service, "get_timeline", fake_get_timeline)
+    monkeypatch.setattr(agents_service.incidents_service, "get_timeline_for_postmortem", fake_get_timeline)
     monkeypatch.setattr(agents_service, "run_postmortem_pipeline", buggy_pipeline)
 
     with pytest.raises(KeyError):
@@ -181,7 +181,7 @@ async def test_generate_postmortem_still_propagates_a_bad_incident_id(monkeypatc
     monkeypatch.setattr(agents_service.cost_budget, "check_cost_budget", no_cost_budget)
     monkeypatch.setattr(agents_service.repository, "insert_agent_execution", fake_insert)
     monkeypatch.setattr(agents_service.repository, "update_agent_execution", fake_update)
-    monkeypatch.setattr(agents_service.incidents_service, "get_timeline", missing_incident)
+    monkeypatch.setattr(agents_service.incidents_service, "get_timeline_for_postmortem", missing_incident)
 
     with pytest.raises(NotFoundError):
         await agents_service.generate_postmortem(None, uuid.uuid4(), actor)

@@ -58,6 +58,12 @@ ASSIGNABLE_PERMISSIONS: tuple[PermissionSpec, ...] = (
         "Postmortems",
     ),
     PermissionSpec(
+        "knowledge:read",
+        "View knowledge",
+        "Search and read ingested knowledge: code, chat, tickets, wiki pages and published documents.",
+        "Knowledge",
+    ),
+    PermissionSpec(
         "knowledge:review",
         "Review knowledge",
         "Approve or reject knowledge proposed by EKIP before it is published.",
@@ -107,17 +113,29 @@ DEFAULT_ROLE_TEMPLATES: tuple[RoleTemplate, ...] = (
     RoleTemplate(
         "viewer",
         "Read-only access to incidents and observability.",
-        ("incident:read", "observability:read"),
+        ("incident:read", "observability:read", "knowledge:read"),
     ),
     RoleTemplate(
         "engineer",
         "Works incidents: report and update them and write postmortems.",
-        ("incident:read", "incident:write", "postmortem:write", "observability:read"),
+        (
+            "incident:read",
+            "incident:write",
+            "postmortem:write",
+            "observability:read",
+            "knowledge:read",
+        ),
     ),
     RoleTemplate(
         "reviewer",
         "Reviews and approves postmortems and proposed knowledge.",
-        ("incident:read", "observability:read", "postmortem:approve", "knowledge:review"),
+        (
+            "incident:read",
+            "observability:read",
+            "postmortem:approve",
+            "knowledge:review",
+            "knowledge:read",
+        ),
     ),
 )
 

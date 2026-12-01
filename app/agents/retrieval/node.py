@@ -33,13 +33,13 @@ from typing import Any
 from langchain_core.language_models import BaseChatModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.access import search_filters
 from app.agents.graph import GraphState
 from app.agents.retrieval.context_assembly import assemble_context
 from app.agents.retrieval.reranking import fused_order_fallback, rerank
 from app.agents.retrieval.rewriting import rewrite_query
 from app.agents.retry import call_with_retry
 from app.retrieval import service as retrieval_service
-from app.retrieval.schemas import SearchFilters
 from app.shared.config.logging import get_logger
 from app.shared.config.settings import get_settings
 
@@ -75,14 +75,10 @@ def make_retrieval_agent_node(
             retry_count=state.retry_count,
         )
 
-        # project_ids left at its default (None = "every project in the
-        # organization"): Identity.project_permissions has no populated
-        # resolution path yet (ENGINEERING_DECISIONS.md #004's flagged gap),
-        # so there is nothing narrower to filter by today -- inherited from
-        # that gap, not a new one introduced here.
-        filters = SearchFilters(
-            organization_id=state.actor.organization_id,
-            permission_codes=state.actor.permissions,
+        # Incident-derived content is always limited to incidents the actor may
+        # read; all content is limited to their projects under enforcement.
+        filters = await search_filters(
+            session, state.actor, permission_codes=state.actor.permissions
         )
 
         try:

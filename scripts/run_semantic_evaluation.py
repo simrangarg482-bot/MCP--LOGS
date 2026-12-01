@@ -618,7 +618,7 @@ async def _fill_repository_derived_evidence(cases, org_slug: str):
     from app.database.models.tenancy_models import Organization
     from app.database.session import session_scope, set_tenant_context
     from app.retrieval import service as retrieval_service
-    from app.retrieval.schemas import SearchFilters
+    from app.agents.access import all_projects_filters
 
     filled = []
     async with session_scope() as session:
@@ -633,7 +633,7 @@ async def _fill_repository_derived_evidence(cases, org_slug: str):
             )
             return []
         await set_tenant_context(session, org_row.id)
-        filters = SearchFilters(organization_id=org_row.id, permission_codes=frozenset())
+        filters = await all_projects_filters(session, org_row.id)
         for case in cases:
             chunks = await retrieval_service.search(session, case.question, filters, top_k=5)
             filled.append(case.model_copy(update={"evidence_texts": [c.content for c in chunks]}))

@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    ForeignKeyConstraint,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -363,6 +364,8 @@ class Project(Base):
     __tablename__ = "projects"
     __table_args__ = (
         UniqueConstraint("organization_id", "name", name="uq_projects_org_name"),
+        # Target of the (project_id, organization_id) foreign keys.
+        UniqueConstraint("id", "organization_id", name="uq_projects_id_organization"),
         Index("ix_projects_organization_id", "organization_id"),
     )
 
@@ -471,6 +474,11 @@ class ConnectorConfig(Base):
 
     __tablename__ = "connector_configs"
     __table_args__ = (
+        # A row can only name a project of its own organization.
+        ForeignKeyConstraint(
+            ["project_id", "organization_id"], ["projects.id", "projects.organization_id"],
+            name="fk_connector_configs_project_same_org",
+        ),
         Index("ix_connector_configs_org_status", "organization_id", "status"),
     )
 

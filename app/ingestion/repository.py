@@ -30,7 +30,7 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.models.ingestion_models import Document, DocumentMetadata, IngestionJob
-from app.database.models.tenancy_models import ConnectorConfig
+from app.database.models.tenancy_models import ConnectorConfig, Project
 from app.ingestion.schemas import DocumentMetadataEntry
 
 # --- Connector configs (read-only; see module docstring) --------------------
@@ -259,6 +259,7 @@ async def insert_document(
     source_url: str | None,
     version: int,
     acl_permission_code: str | None = None,
+    connector_config_id: uuid.UUID | None = None,
 ) -> Document:
     """Insert one document row at `version` and return it. PostgreSQL's
     implicit ``RETURNING`` populates generated defaults during ``flush``;
@@ -281,11 +282,8 @@ async def insert_document(
     see migration `a4c8e1f3b6d2` for the one-time backfill of every row
     this affected before this fix.
 
-    `acl_permission_code` defaults to `None` (no ACL restriction): no caller
-    in this codebase currently passes a non-null value -- see
-    ENGINEERING_DECISIONS.md #007's flagged gap. The parameter exists so a
-    future feature (e.g. connector-config-level tagging) has somewhere to
-    plug in without another signature change.
+    `acl_permission_code` is the permission a reader needs on `project_id`
+    (`shared.document_access`); `connector_config_id` records the owner.
     """
     row = Document(
         organization_id=organization_id,
@@ -298,6 +296,7 @@ async def insert_document(
         status="published",
         version=version,
         acl_permission_code=acl_permission_code,
+        connector_config_id=connector_config_id,
     )
     session.add(row)
     await session.flush()
@@ -369,15 +368,17 @@ async def revive_document(
     project_id: uuid.UUID,
     title: str | None,
     source_url: str | None,
+    acl_permission_code: str | None,
+    connector_config_id: uuid.UUID | None,
 ) -> Document:
     """Make a previously superseded row the current version again (the
     revert case) instead of inserting a duplicate-hash row.
 
     `version` is set to the new highest version so "highest version = current"
-    stays true for `get_latest_document`. `title`/`source_url`/`project_id`
-    are refreshed from the item being ingested now (they are not part of the
-    content hash, so they may have changed). `acl_permission_code`, `status`
-    and `created_at` are left as they were. The caller must replace the row's
+    stays true for `get_latest_document`. `title`/`source_url` and the access
+    attributes are refreshed from the item being ingested now (they are not part
+    of the content hash, so they may have changed). `status` and `created_at`
+    are left as they were. The caller must replace the row's
     metadata and chunks -- see `replace_document_metadata` and
     `retrieval.service.delete_document`.
     """
@@ -386,8 +387,79 @@ async def revive_document(
     row.project_id = project_id
     row.title = title
     row.source_url = source_url
+    row.acl_permission_code = acl_permission_code
+    row.connector_config_id = connector_config_id
     await session.flush()
     return row
+
+
+async def set_document_attribution(
+    session: AsyncSession,
+    row: Document,
+    *,
+    project_id: uuid.UUID,
+    acl_permission_code: str,
+    connector_config_id: uuid.UUID | None,
+) -> None:
+    """Correct who owns and may read an existing row. Its content is untouched."""
+    row.project_id = project_id
+    row.acl_permission_code = acl_permission_code
+    row.connector_config_id = connector_config_id
+    await session.flush()
+
+
+async def lock_connector_status(
+    session: AsyncSession, connector_config_id: uuid.UUID
+) -> str | None:
+    """The connector's current status, with a shared row lock held until the
+    transaction ends: a disconnect cannot slip between this check and the writes
+    that follow it.
+    """
+    stmt = (
+        select(ConnectorConfig.status)
+        .where(ConnectorConfig.id == connector_config_id)
+        .with_for_update(read=True)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def get_connector_status(
+    session: AsyncSession, connector_config_id: uuid.UUID
+) -> str | None:
+    stmt = select(ConnectorConfig.status).where(ConnectorConfig.id == connector_config_id)
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def has_connector_in_another_project(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    source: str,
+    *,
+    excluding: uuid.UUID,
+    project_id: uuid.UUID,
+) -> bool:
+    """Whether another connected connector of `source` would file the same item
+    under a different project (an organization-wide connector files under the
+    default project).
+    """
+    default_project = (
+        select(Project.id)
+        .where(Project.organization_id == organization_id, Project.is_default.is_(True))
+        .limit(1)
+        .scalar_subquery()
+    )
+    stmt = (
+        select(ConnectorConfig.id)
+        .where(
+            ConnectorConfig.organization_id == organization_id,
+            ConnectorConfig.source == source,
+            ConnectorConfig.status != "disconnected",
+            ConnectorConfig.id != excluding,
+            func.coalesce(ConnectorConfig.project_id, default_project) != project_id,
+        )
+        .limit(1)
+    )
+    return (await session.execute(stmt)).first() is not None
 
 
 async def supersede_other_versions(

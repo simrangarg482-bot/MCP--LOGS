@@ -600,6 +600,24 @@ class Settings(BaseSettings):
 
     # --- Investigation Agent live evidence (AGENT_WORKFLOWS.md 2.4's hybrid
     # evidence-gathering extension -- agents/investigation/live/) -----------
+    # Prevention Ledger (app/core/action_items/) --------------------------------
+    action_ledger_enabled: bool = Field(
+        default=False,
+        description=(
+            "Make approved postmortems' action items manageable records. Off: "
+            "behaviour is unchanged (rows are still kept in step with drafts). "
+            "Enable after running scripts/backfill_action_items.py."
+        ),
+    )
+    action_item_reminders_enabled: bool = Field(
+        default=False,
+        description=(
+            "Email owners about due-soon and overdue action items (agents worker, "
+            "daily). Needs action_ledger_enabled and a configured email provider."
+        ),
+    )
+    action_item_due_soon_days: int = Field(default=3, ge=0, le=30)
+
     investigation_live_evidence_enabled: bool = Field(
         default=True,
         description=(
@@ -791,6 +809,17 @@ class Settings(BaseSettings):
         ge=1,
         le=512,
         description="Sentence-transformer encode batch size.",
+    )
+    retrieval_access_enforcement: Literal["off", "report", "enforce"] = Field(
+        default="off",
+        description=(
+            "Project-level access in search (docs/operations/project-access.md). "
+            "'off': organization-wide, as before (incident content is still "
+            "restricted). 'report': as 'off', and log how many results enforcement "
+            "would remove. 'enforce': a result needs the document's required "
+            "permission on its project. Switch to 'enforce' only after "
+            "scripts/reconcile_document_access.py reports a clean verification."
+        ),
     )
     agent_reranking_enabled: bool = Field(
         default=True,

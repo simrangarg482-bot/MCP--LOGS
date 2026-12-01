@@ -213,12 +213,12 @@ async def test_new_organization_gets_three_editable_starter_roles(env) -> None:
 
     assert set(by_name) == {"admin", "viewer", "engineer", "reviewer"}
     assert by_name["admin"].is_builtin and not any(by_name[n].is_builtin for n in ("viewer", "engineer", "reviewer"))
-    assert set(by_name["viewer"].permissions) == {"incident:read", "observability:read"}
+    assert set(by_name["viewer"].permissions) == {"incident:read", "observability:read", "knowledge:read"}
     assert set(by_name["engineer"].permissions) == {
-        "incident:read", "incident:write", "postmortem:write", "observability:read"
+        "incident:read", "incident:write", "postmortem:write", "observability:read", "knowledge:read"
     }
     assert set(by_name["reviewer"].permissions) == {
-        "incident:read", "observability:read", "postmortem:approve", "knowledge:review"
+        "incident:read", "observability:read", "postmortem:approve", "knowledge:review", "knowledge:read"
     }
     assert "system:graph_discovery" not in {p for r in roles for p in r.permissions}
     assert by_name["admin"].member_count == 1
@@ -420,7 +420,7 @@ async def test_the_builtin_admin_role_is_immutable_for_the_app_role(env) -> None
             "WHERE rp.role_id=:r",
             r=admin_role,
         )
-    )[0][0] == 8
+    )[0][0] == 9
     assert (
         await env.sup(
             "SELECT count(*) FROM role_permissions rp JOIN permissions p ON p.id=rp.permission_id "

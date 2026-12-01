@@ -64,6 +64,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.action_items import service as action_items_service
 from app.core.audit.service import record_audit_event
 from app.core.auth import service as auth_service
 from app.core.exceptions import NotFoundError, ValidationError
@@ -240,6 +241,20 @@ async def plan_user_data_deletion(
                 "this person created are deliberately NOT touched: they are "
                 "shared with a project, exactly as documents authored by a "
                 "departing employee remain organization knowledge."
+            ),
+        ),
+        PlannedStep(
+            category="action_item_ownership",
+            action="anonymize",
+            table="action_items",
+            count=await action_items_service.count_open_items_owned_by(
+                session, user_id, organization_id
+            ),
+            rationale=(
+                "Unfinished corrective actions are organization work: the departing "
+                "person is removed as owner so the item can be reassigned. Finished "
+                "items and their history are retained; the reference dereferences to "
+                "the anonymized user row."
             ),
         ),
         PlannedStep(
@@ -444,6 +459,11 @@ async def execute_user_data_deletion(
         "user_private_memory",
         "hard_delete",
         lambda: memory_repository.hard_delete_user_scoped(session, user_id, organization_id),
+    )
+    await _run(
+        "action_item_ownership",
+        "anonymize",
+        lambda: action_items_service.unassign_departed_owner(session, actor, user_id),
     )
     if email is not None:
         await _run(

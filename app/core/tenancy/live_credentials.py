@@ -29,6 +29,7 @@ class LiveConnectorCredential:
     __slots__ = (
         "config",
         "connector_config_id",
+        "filed_under_project_id",
         "organization_id",
         "project_id",
         "source",
@@ -44,7 +45,10 @@ class LiveConnectorCredential:
         source: str,
         config: Mapping[str, Any],
         token: str,
+        filed_under_project_id: uuid.UUID | None = None,
     ) -> None:
+        #: The project this connector's content belongs to once indexed.
+        self.filed_under_project_id = filed_under_project_id
         self.connector_config_id = connector_config_id
         self.organization_id = organization_id
         self.project_id = project_id

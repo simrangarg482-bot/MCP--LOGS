@@ -19,7 +19,7 @@ The first thing to know is that **the folder is called `mcp-logs`, but the proje
 - The string `mcp-logs` appears in only three places I could find:
   1. the local folder name on the developer's machine;
   2. the Railway production hostname `https://mcp-logs-production.up.railway.app`, mentioned in `docs/PROJECT_STATUS.md` Phase 30 [DOCUMENTATION VERIFIED];
-  3. two one-off root scripts, `check_mcp_logs_connector.py` and `clear_stuck_mcp_logs_lock.py`, which diagnose one specific connector's ingestion lock (their docstrings refer to "the orphaned mcp-logs ingestion lock"; the connector id is hardcoded). [CODE VERIFIED]
+  3. two one-off scripts, `check_mcp_logs_connector.py` and `clear_stuck_mcp_logs_lock.py` (now archived in `cleanup_quarantine/root_scripts/`), which diagnose one specific connector's ingestion lock (their docstrings refer to "the orphaned mcp-logs ingestion lock"; the connector id is hardcoded). [CODE VERIFIED]
 
 It is **not** a log-aggregation product. [INFERRED FROM CODE] The most likely explanation is that the GitHub repository and the Railway project were named `mcp-logs`, while the product was named EKIP. Nothing in the code depends on the name `mcp-logs`. Throughout this guide, **"mcp-logs", "the repo" and "EKIP" all mean the same codebase.**
 
@@ -63,7 +63,7 @@ To be honest about coverage:
 - **Read line by line, or nearly:** `app/shared/config/settings.py`, `app/database/session.py`, every Alembic migration in `app/database/migrations/versions/`, `app/api/main.py`, `app/api/deps.py`, `app/api/errors.py`, `app/api/middleware.py`, `app/api/rate_limit.py`, `app/core/exceptions.py`, `app/shared/schemas/identity.py`, `app/core/auth/service.py`, the relevant parts of `app/core/users/service.py` and `app/core/users/repository.py`, `app/mcp/auth.py`, `app/mcp/dispatch.py`, `app/mcp/rate_limit.py`, `app/mcp/servers/server.py`, `app/mcp/servers/main.py`, `scripts/run_mcp_server.py`, `app/mcp/oauth/provider.py`, every MCP tool handler, `app/agents/graph.py`, `app/agents/service.py` (main functions), `app/agents/confidence.py`, `app/agents/retrieval/node.py`, `app/agents/answer/node.py`, `app/agents/investigation/node.py`, the main parts of `app/agents/investigation/evidence.py`, `app/retrieval/service.py`, `app/retrieval/schemas.py`, `app/retrieval/embedding.py`, `app/retrieval/ranking/fusion.py`, the filter logic in `app/retrieval/pgvector/store.py`, the core of `app/ingestion/service.py`, `app/ingestion/workers/main.py`, `app/ingestion/workers/tasks.py`, `app/ingestion/connectors/base.py`, `app/ingestion/processors/*`, `scripts/verify_rls_isolation.py`, the CI workflows, the Dockerfile, `docker-compose.yml`, the Railway/Render/Cloudflare configs, the `.env*.example` files.
 - **Read at docstring / signature level (enough to describe responsibilities, not every branch):** the other `core/*` services (graph, proactive, privacy, knowledge, memory, incidents, tenancy beyond the functions quoted), each individual connector implementation, `app/agents/investigation/critique.py` and `hypothesis.py`, the knowledge-gap and postmortem pipelines, `app/evaluation/*`, the frontend (only `client.ts`, `config.ts`, `auth.ts`, `mcp.ts`, `tokenStore.ts`, `AuthContext.tsx`, the routes file and the directory listing), `infra/main.bicep` (resource list only).
 - **Test files:** I read the test *names* and a subset of test bodies (listed in Part 17). I did **not** run the test suite.
-- **Not staged/read:** some large docs (`docs/USER_TESTING_GUIDE.md`, `docs/SEMANTIC_BENCHMARK.md`, `docs/REAL_E2E_TEST_PLAN.md`, `EKIP_CODE_READING_ROADMAP.md` only skimmed), most frontend pages and components, `frontend/e2e/*` bodies.
+- **Not staged/read:** some large docs (`docs/USER_TESTING_GUIDE.md`, `docs/SEMANTIC_BENCHMARK.md`, `docs/REAL_E2E_TEST_PLAN.md`, `cleanup_quarantine/old_documents/EKIP_CODE_READING_ROADMAP.md` only skimmed), most frontend pages and components, `frontend/e2e/*` bodies.
 
 When a statement below depends on a file I only read at signature level, it is labelled [DOCUMENTATION VERIFIED] (it comes from that file's own docstring) rather than [CODE VERIFIED].
 
@@ -753,12 +753,12 @@ mcp-logs/                                   (EKIP)
 ├── .dockerignore / .gitignore
 ├── railway.backend.json / railway.mcp.json / railway.ingestion-worker.json / railway.agents-worker.json
 ├── render.yaml                             Render blueprint for the two workers
-├── EKIP_CODE_READING_ROADMAP.md            (157 KB) earlier, author-written reading roadmap
+├── cleanup_quarantine/old_documents/            archived documents, incl. EKIP_CODE_READING_ROADMAP.md
 ├── EKIP_STRATEGIC_ANALYSIS.md              strategic review / proposed priorities
 ├── EKIP_TENANT_ISOLATION_SECURITY_REVIEW.md  the security review that drove RLS + ekip_app
-├── check_*.py, clear_stuck_*.py, get_arq_job_*.py, list_*_connectors.py, find_ragflow_connectors.py,
-│   create_incidents_connector.py, test_direct_enqueue.py   ~30 one-off operational/debug scripts (root)
-├── Claude outputs/get_arq_job_results.py   near-duplicate of root get_arq_job_results.py (leftover)
+├── cleanup_quarantine/root_scripts/              archived one-off scripts (check_*, clear_*, get_arq_job_*, list_*,
+│                                             find_*, create_*, test_direct_enqueue); 4 moved to scripts/ops/
+├── cleanup_quarantine/unused_experiments/        stale and unused files, incl. an old copy of get_arq_job_results.py
 ├── _to_delete/sitecustomize.py.diagnostic  temporary diagnostic, self-described "safe to delete"
 ├── .claude/ (launch.json, settings.json)   local editor/assistant config
 ├── .github/workflows/
@@ -903,7 +903,7 @@ For each: **purpose · why it exists · who depends on it · what it depends on 
 - **Purpose:** process entrypoints (`run_*`), security verification, seeding, diagnostics, evaluations, live test suites, onboarding harness.
 - **Kind:** mix of runtime entrypoints (`run_api_server.py`, `run_mcp_server.py`, `run_ingestion_worker.py`), tooling, and live tests.
 
-### repository-root `check_*.py` / `clear_stuck_*.py` / etc.
+### `cleanup_quarantine/root_scripts/` and `scripts/ops/` (formerly repository-root scripts)
 - **Purpose:** one-off diagnostics written during specific incidents (hardcoded connector/job ids, e.g. `9b336f44-...`). Some are interactive and destructive in Redis (e.g. `clear_stuck_mcp_logs_lock.py` deletes three keys after typed confirmation).
 - **Kind:** **operational leftovers**. Not imported by anything. Treat as historical debugging artifacts, not part of the product. [CODE VERIFIED by reading several headers]
 
@@ -2414,7 +2414,7 @@ No ingestion.
 - What bug would appear if you forgot to re-call `set_tenant_context` after `commit()`?
 
 #### 13. Related
-`app/core/tenancy/service.py` (status/checkpoint writers), migration `d2e5f8a3c1b6` (bypass functions), `c2d3e4f5a6b7` (progress columns), `app/shared/rate_limiter.py`, `app/shared/distributed_rate_limiter.py`, root diagnostics (`check_ingestion_job_status.py`, `clear_stuck_*`).
+`app/core/tenancy/service.py` (status/checkpoint writers), migration `d2e5f8a3c1b6` (bypass functions), `c2d3e4f5a6b7` (progress columns), `app/shared/rate_limiter.py`, `app/shared/distributed_rate_limiter.py`, archived diagnostics in `cleanup_quarantine/root_scripts/` (`check_ingestion_job_status.py`, `clear_stuck_*`).
 
 ---
 
@@ -2489,7 +2489,7 @@ To run ingestion jobs outside the API process with retries, timeouts, per-connec
 How do you prevent two workers syncing the same connector? What happens on the third failure? Why a custom worker subclass? What happens if Redis restarts mid-job? (The job's in-progress key may be lost; the lock TTL self-heals; root scripts `clear_stuck_*_lock.py` exist precisely for stuck locks.)
 
 #### 13. Related
-`app/api/main.py::_lifespan`, `app/api/routers/tenancy.py::sync_connector` / `trigger_connector_event` / replay, `tests/ingestion/test_worker_settings.py`, `tests/ingestion/workers/test_tasks.py`, root `check_arq_queue.py`, `get_arq_job_info.py`, `clear_stuck_locks.py`.
+`app/api/main.py::_lifespan`, `app/api/routers/tenancy.py::sync_connector` / `trigger_connector_event` / replay, `tests/ingestion/test_worker_settings.py`, `tests/ingestion/workers/test_tasks.py`, `scripts/ops/check_arq_queue.py`; archived `get_arq_job_info.py`, `clear_stuck_locks.py` in `cleanup_quarantine/root_scripts/`.
 
 #### Individual file entries for Steps 16–26
 
@@ -4920,12 +4920,12 @@ Only decisions with repository evidence.
 ### "Background job doesn't run"
 1. Redis reachable? API logs `arq_pool_unavailable_at_startup`; `/ready` shows `redis: degraded`; `/sync` returns 503.
 2. Worker running and polling the right queue? Ingestion `arq:queue:ingestion`; API enqueues there (`default_queue_name`). Agents worker uses `arq:queue:agents`.
-3. Duplicate skipped? Log `ingestion_job_task_skipped_duplicate` → a lock `ekip:ingestion:lock:{id}` exists (TTL = job timeout + 300 s). Root `check_connector_locks.py`, `clear_stuck_*_lock.py`.
+3. Duplicate skipped? Log `ingestion_job_task_skipped_duplicate` → a lock `ekip:ingestion:lock:{id}` exists (TTL = job timeout + 300 s). `scripts/ops/check_connector_locks.py`; archived `clear_stuck_*_lock.py` in `cleanup_quarantine/root_scripts/`.
 4. Connector disconnected → `ingestion_job_task_skipped_disconnected`.
 5. Job failed → `ingestion_jobs.failed_stage`, `last_error_type`, `retry_count`; after 3 tries `dead_lettered` → replay endpoint.
 6. Worker silent after startup → dead idle Redis connection (fixed by `socket_timeout`/`health_check_interval` in `_on_startup`; the resilient worker backs off on poll errors).
 7. Timeouts on first sync → increase `INGESTION_JOB_TIMEOUT_SECONDS`; progress resumes from checkpoints.
-8. Enqueue "succeeded" but nothing happened after long idle → the API pool's `health_check_interval` fix; confirm with `test_direct_enqueue.py` / `check_arq_queue.py` (root diagnostics).
+8. Enqueue "succeeded" but nothing happened after long idle → the API pool's `health_check_interval` fix; confirm with `scripts/ops/check_arq_queue.py` (and the archived `cleanup_quarantine/root_scripts/test_direct_enqueue.py`).
 
 ### "Answer quality is poor / always investigates"
 1. `confidence_evaluated` log: which signal is low?
@@ -5311,7 +5311,7 @@ See Part 17.4.
 - **Global roles** limit multi-tenant customization.
 - **Two limiter implementations** (in-process vs Redis) with different failure semantics.
 - **Two document writers** (`ingestion.repository.insert_document`, `core.knowledge.repository.insert_document`) to one table (documented, deliberate).
-- **Root-level one-off scripts** (~30) with hardcoded ids; `_to_delete/` and `Claude outputs/` leftovers.
+- **Former root-level one-off scripts** with hardcoded ids, now archived in `cleanup_quarantine/`; `_to_delete/` leftovers.
 - **Large docstrings as history**: valuable context, but some are stale (24.5).
 - **mcp_requests without org** limits per-tenant MCP dashboards.
 - **Unexpected agent errors return HTTP 200** with a generic message (a documented choice; makes monitoring rely on `agent_executions.status`).
