@@ -628,7 +628,13 @@ async def test_get_timeline_cross_organization_denied(monkeypatch) -> None:
 # --- update_incident: resolved_at bookkeeping / audit changed_fields --------
 
 
-async def _run_update_incident(monkeypatch, *, existing_resolved_at, patch):
+async def _run_update_incident(
+    monkeypatch,
+    *,
+    existing_resolved_at,
+    patch,
+    permissions=frozenset({"incident:read", "incident:write"}),
+):
     """Drive `update_incident` with the repository/audit calls mocked,
     returning (repo_update_kwargs, audit_changed_fields).
     """
@@ -640,7 +646,7 @@ async def _run_update_incident(monkeypatch, *, existing_resolved_at, patch):
         subject=str(uuid.uuid4()),
         organization_id=organization_id,
         user_id=uuid.uuid4(),
-        permissions=frozenset({"incident:write"}),
+        permissions=permissions,
     )
     existing = _incident_row(
         organization_id, id=incident_id, project_id=project_id, resolved_at=existing_resolved_at
@@ -667,6 +673,20 @@ async def _run_update_incident(monkeypatch, *, existing_resolved_at, patch):
         None, actor, organization_id, incident_id, IncidentUpdate(**patch)
     )
     return captured["update_kwargs"], captured["changed_fields"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["incident:read", "incident:write"])
+@pytest.mark.parametrize("patch", [{}, {"status": "resolved"}])
+async def test_update_incident_requires_both_read_and_write(monkeypatch, code, patch) -> None:
+    """The response is the incident itself, so editing needs `incident:read`
+    as well as `incident:write` -- even for an empty patch, which changes
+    nothing but would still return the content.
+    """
+    with pytest.raises(PermissionDeniedError):
+        await _run_update_incident(
+            monkeypatch, existing_resolved_at=None, patch=patch, permissions=frozenset({code})
+        )
 
 
 @pytest.mark.asyncio

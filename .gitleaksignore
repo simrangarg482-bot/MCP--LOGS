@@ -1,0 +1,61 @@
+# Reviewed gitleaks findings that are NOT secrets (examples, placeholders, test or CI-only values).
+# Each line ignores exactly one finding: commit:file:rule:line. Nothing else is suppressed,
+# so the same rule still reports any new match, including in these files.
+# Reviewed 2026-12-02 against gitleaks 8.21.2 and .gitleaks.toml.
+
+# .env.railway.example:49 -- format example in a comment: password shown as '...'
+2150b22046ab54d9be44334c4714143d03d86aaf:.env.railway.example:connection-string-with-credentials:49
+
+# .github/workflows/main-extra.yml:81 -- disposable CI-only Postgres password (ekip_ci_only)
+09229be512e65efbf18fee859b77f95077f512ed:.github/workflows/main-extra.yml:connection-string-with-credentials:81
+
+# docs/USER_TESTING_GUIDE.md:326 -- documentation placeholder (user:password@host)
+5b4cfdd4b7f6340191a3f531c104d331acf39bba:docs/USER_TESTING_GUIDE.md:connection-string-with-credentials:326
+
+# docs/operations/deployment-cloudflare.md:81 -- documentation placeholder (<upstash-host>:<port>)
+d52b785a35fbabd3b51df770eb7854ce1a8cfcb9:docs/operations/deployment-cloudflare.md:connection-string-with-credentials:81
+
+# docs/operations/deployment-cloudflare.md:91 -- documentation placeholder (<upstash-host>:<port>)
+9ef3815d5872d6343bf1ad28cde741ab8efd1bab:docs/operations/deployment-cloudflare.md:connection-string-with-credentials:91
+
+# docs/operations/deployment-cloudflare.md:119 -- documentation placeholder (<upstash-host>:<port>)
+fc06c91c0e7a971cdb6781353e2758a5ef3d1995:docs/operations/deployment-cloudflare.md:connection-string-with-credentials:119
+
+# infra/main.bicep:129 -- public Azure built-in role ID (Key Vault Secrets User), not a key
+09229be512e65efbf18fee859b77f95077f512ed:infra/main.bicep:generic-api-key:129
+
+# infra/main.bicep:299 -- URL format in a comment: [:password]
+09229be512e65efbf18fee859b77f95077f512ed:infra/main.bicep:connection-string-with-credentials:299
+
+# render.yaml:33 -- documentation placeholder (<upstash-host>:<port>)
+d52b785a35fbabd3b51df770eb7854ce1a8cfcb9:render.yaml:connection-string-with-credentials:33
+
+# scripts/rls_isolation_test.py:82 -- usage example with a placeholder password and host
+09229be512e65efbf18fee859b77f95077f512ed:scripts/rls_isolation_test.py:connection-string-with-credentials:82
+
+# scripts/run_real_e2e.ps1:201 -- local docker-compose development password
+2150b22046ab54d9be44334c4714143d03d86aaf:scripts/run_real_e2e.ps1:connection-string-with-credentials:201
+
+# scripts/verify_rls_isolation.py:752 -- throwaway signup password used inside a rolled-back verification transaction
+86e04c10b8fed48acdb3b6659ce7beb07b13ece5:scripts/verify_rls_isolation.py:generic-api-key:752
+
+# tests/agents/feedback/test_redaction.py:41 -- truncated fake private key used to test redaction
+aaa71f21809acf825e6349a4e46604adb9d0daa1:tests/agents/feedback/test_redaction.py:private-key:41
+
+# tests/agents/feedback/test_redaction.py:50 -- fake password (hunter2pass) used to test redaction
+aaa71f21809acf825e6349a4e46604adb9d0daa1:tests/agents/feedback/test_redaction.py:connection-string-with-credentials:50
+
+# tests/agents/feedback/test_redaction.py:55 -- redaction output marker, no credential
+aaa71f21809acf825e6349a4e46604adb9d0daa1:tests/agents/feedback/test_redaction.py:connection-string-with-credentials:55
+
+# tests/agents/feedback/test_redaction.py:59 -- fake credentials used to test redaction
+aaa71f21809acf825e6349a4e46604adb9d0daa1:tests/agents/feedback/test_redaction.py:generic-api-key:59
+
+# tests/ingestion/test_worker_settings.py:89 -- fake password for redis.example.com in a unit test
+4ffda8dee78d8d748e14946ea52ae1406f6ae5c9:tests/ingestion/test_worker_settings.py:connection-string-with-credentials:89
+
+# tests/ingestion/test_worker_settings.py:90 -- fake password for redis.example.com in a unit test
+4ffda8dee78d8d748e14946ea52ae1406f6ae5c9:tests/ingestion/test_worker_settings.py:connection-string-with-credentials:90
+
+# tests/ingestion/test_worker_settings.py:105 -- fake password for redis.example.com in a unit test
+4ffda8dee78d8d748e14946ea52ae1406f6ae5c9:tests/ingestion/test_worker_settings.py:connection-string-with-credentials:105

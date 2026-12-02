@@ -36,7 +36,7 @@ jobs:
       REDIS_URL: redis://127.0.0.1:6379/0
       JWT_SECRET_KEY: ci-only-placeholder-jwt-secret-not-a-real-secret
       OPENAI_API_KEY: sk-ci-placeholder-not-a-real-key
-      CONNECTOR_SECRET_MASTER_KEY: 00112233445566778899aabbccddeeff00112233445566778899aabbccddee
+      CONNECTOR_SECRET_MASTER_KEY: 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
       # Read by migration b8f3d6a1c4e7 (provisions the ekip_app role) --
       # this job connects as the disposable Postgres's own superuser
       # (`ekip`, set above), the CI-local equivalent of the migration/admin

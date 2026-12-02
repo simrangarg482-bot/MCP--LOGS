@@ -10,7 +10,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: [main, ekip-testing]
 
 # A newer push/PR update cancels whatever this workflow was already running
 # for the same PR/branch -- no point finishing a check against code that's
@@ -28,7 +28,7 @@ env:
   REDIS_URL: redis://127.0.0.1:5999/0
   JWT_SECRET_KEY: ci-only-placeholder-jwt-secret-not-a-real-secret
   OPENAI_API_KEY: sk-ci-placeholder-not-a-real-key
-  CONNECTOR_SECRET_MASTER_KEY: 00112233445566778899aabbccddeeff00112233445566778899aabbccddee
+  CONNECTOR_SECRET_MASTER_KEY: 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
   ENVIRONMENT: test
 
 jobs:

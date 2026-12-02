@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import socket
 import statistics
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -26,7 +28,45 @@ from app.database.models.retrieval_models import DocumentationChunk
 from app.database.session import session_scope, set_tenant_context
 from app.retrieval.pgvector.store import PgVectorStore
 from app.retrieval.schemas import SearchFilters
+from app.shared.config.settings import get_settings
 from app.shared.schemas import Identity
+
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _database_address() -> tuple[str, int]:
+    address = urlsplit(str(get_settings().database_url))
+    return address.hostname or "", address.port or 5432
+
+
+def _skip_unless_reachable(host: str, port: int) -> None:
+    """Skip only when nothing accepts a connection at the configured database
+    address. A server that is reachable but rejects the login, lacks the
+    migrations or fails an RLS check still fails the test.
+    """
+    try:
+        socket.create_connection((host, port), timeout=5).close()
+    except OSError as exc:
+        pytest.skip(f"no database reachable at {host}:{port} ({type(exc).__name__})")
+
+
+@pytest.fixture
+def real_database() -> None:
+    _skip_unless_reachable(*_database_address())
+
+
+@pytest.fixture
+def local_database() -> None:
+    """For benchmarks that create organizations, documents and chunks and never
+    remove them: run only against a database on this machine, so a configured
+    hosted database (such as the real Neon one in `.env`) is never written to.
+    The host is checked before any connection is attempted.
+    """
+    host, port = _database_address()
+    if host not in _LOOPBACK_HOSTS:
+        pytest.skip(f"writes benchmark data; runs only against a local database, not {host!r}")
+    _skip_unless_reachable(host, port)
 
 
 def _request_times(client: TestClient, *, endpoint: str, requests: int = 25, workers: int = 8) -> tuple[list[float], float]:
@@ -46,7 +86,7 @@ def _request_times(client: TestClient, *, endpoint: str, requests: int = 25, wor
 
 
 @pytest.mark.skipif(not os.getenv("DATABASE_URL"), reason="requires DATABASE_URL for a real RLS proof")
-def test_p0_rls_isolation_proof() -> None:
+def test_p0_rls_isolation_proof(real_database) -> None:
     script = PROJECT_ROOT / "scripts" / "verify_rls_isolation.py"
     result = subprocess.run(
         [sys.executable, str(script)],
@@ -73,7 +113,7 @@ def test_p0_api_health_concurrency_benchmark() -> None:
 
 
 @pytest.mark.asyncio
-async def test_p0_pgvector_search_benchmark() -> None:
+async def test_p0_pgvector_search_benchmark(local_database) -> None:
     async with session_scope() as session:
         organization = await tenancy_service.create_organization(
             session,
@@ -81,7 +121,7 @@ async def test_p0_pgvector_search_benchmark() -> None:
         )
         await set_tenant_context(session, organization.id)
         project = await tenancy_service.get_default_project(
-            Identity.for_agent("p0-benchmark", organization.id), organization.id
+            session, Identity.for_agent("p0-benchmark", organization.id), organization.id
         )
 
         rows: list[DocumentationChunk] = []
@@ -137,7 +177,7 @@ async def test_p0_pgvector_search_benchmark() -> None:
 
 
 @pytest.mark.asyncio
-async def test_p0_rag_latency_benchmark() -> None:
+async def test_p0_rag_latency_benchmark(local_database) -> None:
     if not os.getenv("OPENAI_API_KEY"):
         pytest.skip("requires OPENAI_API_KEY for the real LLM-backed RAG path")
 
@@ -148,7 +188,7 @@ async def test_p0_rag_latency_benchmark() -> None:
         )
         await set_tenant_context(session, organization.id)
         project = await tenancy_service.get_default_project(
-            Identity.for_agent("p0-rag-benchmark", organization.id), organization.id
+            session, Identity.for_agent("p0-rag-benchmark", organization.id), organization.id
         )
         doc = Document(
             organization_id=organization.id,
