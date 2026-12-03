@@ -93,8 +93,9 @@ class RecordingRedis:
     def __init__(self):
         self.enqueued: list[tuple[str, str]] = []
 
-    async def enqueue_job(self, name, arg):
+    async def enqueue_job(self, name, arg, **_options):  # accepts arq's `_job_id`
         self.enqueued.append((name, arg))
+        return object()
 
 
 @pytest_asyncio.fixture

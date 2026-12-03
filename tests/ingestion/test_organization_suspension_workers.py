@@ -178,8 +178,74 @@ class _Redis:
     def __init__(self):
         self.enqueued: list[tuple[str, str]] = []
 
-    async def enqueue_job(self, name, arg):
+    async def enqueue_job(self, name, arg, **_options):  # accepts arq's `_job_id`
         self.enqueued.append((name, arg))
+        return object()
+
+
+class _DedupingRedis:
+    """Mimics arq: an id already queued (or whose result is kept) is refused with None."""
+
+    def __init__(self):
+        self.job_ids: list[str] = []
+        self.enqueued: list[tuple[str, str]] = []
+
+    async def enqueue_job(self, name, arg, *, _job_id=None):
+        if _job_id is not None and _job_id in self.job_ids:
+            return None
+        self.job_ids.append(_job_id)
+        self.enqueued.append((name, arg))
+        return object()
+
+
+class _FrozenClock:
+    def __init__(self, now):
+        self.now = now
+
+    def __call__(self, tz=None):
+        return self.now
+
+
+@pytest.mark.asyncio
+async def test_replayed_reconciliations_in_one_hour_queue_one_sync_each(monkeypatch) -> None:
+    # After the host sleeps, arq replays every missed hourly slot back to back on wake-up.
+    from datetime import UTC, datetime
+
+    keep = [uuid.uuid4(), uuid.uuid4()]
+    monkeypatch.setattr(ingestion_tasks, "session_scope", _scope)
+
+    async def fake_list(session):
+        return keep, 0
+
+    monkeypatch.setattr(ingestion_tasks.service, "list_reconciliation_connector_config_ids", fake_list)
+    clock = _FrozenClock(datetime(2026, 12, 3, 7, 23, tzinfo=UTC))
+    monkeypatch.setattr(ingestion_tasks, "datetime", SimpleNamespace(now=clock))
+    redis = _DedupingRedis()
+    for _replay in range(9):
+        await ingestion_tasks.scheduled_reconciliation({"redis": redis})
+    assert redis.enqueued == [("run_ingestion_job_task", str(i)) for i in keep]
+    assert redis.job_ids == [f"reconcile:{i}:2026120307" for i in keep]
+
+
+@pytest.mark.asyncio
+async def test_the_next_hour_reconciliation_is_not_blocked(monkeypatch) -> None:
+    from datetime import UTC, datetime
+
+    keep = [uuid.uuid4()]
+    monkeypatch.setattr(ingestion_tasks, "session_scope", _scope)
+
+    async def fake_list(session):
+        return keep, 0
+
+    monkeypatch.setattr(ingestion_tasks.service, "list_reconciliation_connector_config_ids", fake_list)
+    clock = _FrozenClock(datetime(2026, 12, 3, 7, 0, tzinfo=UTC))
+    monkeypatch.setattr(ingestion_tasks, "datetime", SimpleNamespace(now=clock))
+    redis = _DedupingRedis()
+    await ingestion_tasks.scheduled_reconciliation({"redis": redis})
+    clock.now = datetime(2026, 12, 3, 8, 0, tzinfo=UTC)
+    await ingestion_tasks.scheduled_reconciliation({"redis": redis})
+    assert redis.enqueued == [("run_ingestion_job_task", str(keep[0]))] * 2
+    assert redis.job_ids == [f"reconcile:{keep[0]}:2026120307", f"reconcile:{keep[0]}:2026120308"]
 
 
 @pytest.mark.asyncio

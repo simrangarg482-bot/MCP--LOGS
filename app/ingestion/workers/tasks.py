@@ -11,6 +11,7 @@ docstring on why `session_scope()` exists) and delegates immediately to
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 
 import structlog
 from arq.worker import Retry
@@ -281,13 +282,28 @@ async def scheduled_reconciliation(ctx: dict) -> None:
             session
         )
 
+    # One reconciliation sync per connector per clock hour. arq replays every missed cron slot
+    # back to back when the worker resumes after a pause (e.g. the host slept for hours); without
+    # a stable job id each replay would queue another full sync of every connector. arq refuses
+    # an id that is already queued or whose result is still kept (default 1 hour), so replays
+    # within the same hour collapse into one job, while the next hour's id is new and its normal
+    # run is never blocked. Manual syncs enqueue elsewhere without an id and are unaffected.
+    hour_bucket = datetime.now(UTC).strftime("%Y%m%d%H")
     redis = ctx["redis"]
+    enqueued = 0
     for connector_config_id in connector_config_ids:
-        await redis.enqueue_job("run_ingestion_job_task", str(connector_config_id))
+        job = await redis.enqueue_job(
+            "run_ingestion_job_task",
+            str(connector_config_id),
+            _job_id=f"reconcile:{connector_config_id}:{hour_bucket}",
+        )
+        enqueued += job is not None
 
     logger.info(
         "ingestion_reconciliation_scheduled",
         connector_config_count=len(connector_config_ids),
+        enqueued_count=enqueued,
+        already_queued_this_hour=len(connector_config_ids) - enqueued,
         skipped_suspended_organizations=skipped_suspended,
     )
 
